@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -67,6 +68,15 @@ CURSOR_HTTP_HEADERS = {
     "Referer": "https://cursor.com/settings",
     "Accept": "application/json",
 }
+# ChatGPT account plan + entitlement expiry (Codex subscription renewal date).
+CODEX_ACCOUNTS_API = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27"
+# z.ai Coding Plan subscription (GLM), business token as plain Authorization.
+ZAI_SUBSCRIPTION_API = "https://api.z.ai/api/biz/subscription/list"
+# Antigravity (Google Cloud Code Assist) consumer quota APIs.
+ANTIGRAVITY_API_BASE = "https://daily-cloudcode-pa.googleapis.com/v1internal"
+ANTIGRAVITY_UA = "antigravity/1.5.27"
+ANTIGRAVITY_KEYCHAIN_SERVICE = "gemini"
+ANTIGRAVITY_KEYCHAIN_ACCOUNT = "antigravity"
 TIMEOUT_S = 15
 # Groq Whisper free tier (https://console.groq.com/docs/rate-limits)
 GROQ_STT_USAGE = Path.home() / ".cache" / "llm-finance" / "groq_stt_usage.json"
@@ -97,6 +107,10 @@ class Snapshot:
     kind: str = "quota"  # quota | balance | spend
     amount: str = ""  # spend/balance: shown in the shared value column
     plan: str = ""  # subscription label for the widget group header
+    plan_until: str = ""  # subscription expiry, «19 Nov» style, widget badge only
+    reset_at: str = ""  # ISO-8601 UTC reset timestamp for local-time formatting in widget
+    spend_24h: str = ""  # optional trailing 24h spend (e.g. DeepSeek)
+    spend_7d: str = ""  # optional trailing 7d spend (e.g. DeepSeek)
 
 
 @dataclass
@@ -131,25 +145,33 @@ def _http_json(
     *,
     headers: dict[str, str] | None = None,
     body: dict | None = None,
+    retries: int = 1,
 ) -> tuple[int, object]:
+    """JSON request; one retry on transport errors only (status 0 — timeout,
+    DNS, reset). HTTP error statuses return as-is, they are answers."""
     data = None if body is None else json.dumps(body).encode()
     h = {"Accept": "application/json", **(headers or {})}
     if body is not None:
         h.setdefault("Content-Type", "application/json")
-    req = urllib.request.Request(url, data=data, headers=h, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
-            raw = resp.read().decode()
-            return resp.status, json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode(errors="replace")
+    status, payload = 0, {"error": "no attempt"}
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=data, headers=h, method=method)
         try:
-            payload = json.loads(raw) if raw else {}
-        except json.JSONDecodeError:
-            payload = {"error": raw[:200]}
-        return e.code, payload
-    except Exception as e:  # noqa: BLE001
-        return 0, {"error": str(e)}
+            with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+                raw = resp.read().decode()
+                return resp.status, json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode(errors="replace")
+            try:
+                payload = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                payload = {"error": raw[:200]}
+            return e.code, payload
+        except Exception as e:  # noqa: BLE001
+            status, payload = 0, {"error": str(e)}
+            if attempt < retries:
+                time.sleep(1)
+    return status, payload
 
 
 def _pct(used: float, limit: float) -> float:
@@ -206,6 +228,40 @@ def _fmt_reset(iso_or_ms: str | int | float | None, *, idle: str = "") -> str:
         return idle
     now = datetime.now().astimezone()
     return _fmt_countdown_secs(int((dt - now).total_seconds()), until=dt)
+
+
+def _parse_datetime(value: object) -> datetime | None:
+    """ISO, «YYYY-MM-DD HH:MM:SS» (z.ai console, Beijing wall time) or epoch s/ms."""
+    if value is None or value == "":
+        return None
+    try:
+        if isinstance(value, (int, float)) or (
+            isinstance(value, str) and value.isdigit()
+        ):
+            ms = int(value)
+            if ms > 10_000_000_000:
+                ms //= 1000
+            return datetime.fromtimestamp(ms, tz=timezone.utc).astimezone()
+        s = str(value).replace("Z", "+00:00").strip()
+        return datetime.fromisoformat(s).astimezone()
+    except (ValueError, TypeError, OSError, OverflowError):
+        # z.ai console times are "YYYY-MM-DD HH:MM:SS" without tz info.
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$", s)
+        if m:
+            try:
+                return datetime(
+                    *map(int, m.groups()), tzinfo=timezone(timedelta(hours=8))
+                ).astimezone()
+            except ValueError:
+                return None
+        return None
+
+
+def _fmt_until(dt: datetime | None) -> str:
+    """Subscription expiry badge date, «19 Nov» style (no year, no time)."""
+    if dt is None:
+        return ""
+    return dt.strftime("%-d %b")
 
 
 def _codex_window_reset(window: dict) -> str:
@@ -401,6 +457,8 @@ def fetch_cursor() -> list[Snapshot]:
     api_pct = float(usage.get("apiPercentUsed") or 0)
     total = float(usage.get("totalSpend") or 0)
     reset = _fmt_reset(data.get("billingCycleEnd"))
+    # Monthly quota ⇒ subscription expiry is the billing-cycle reset day.
+    plan_until = _fmt_until(_parse_datetime(data.get("billingCycleEnd")))
     return [
         Snapshot(
             "Cursor",
@@ -409,6 +467,7 @@ def fetch_cursor() -> list[Snapshot]:
             detail=reset,
             kind="spend",
             amount=f"${total / 100.0:.2f}",
+            plan_until=plan_until,
         ),
         Snapshot(
             "Cursor API",
@@ -514,6 +573,27 @@ def _refresh_codex_auth(auth: dict) -> tuple[dict | None, str]:
     return auth, ""
 
 
+def _codex_plan_until(headers: dict[str, str], account_id: str) -> str:
+    """ChatGPT entitlement expiry (Plus renewal date), «12 Nov» style."""
+    status, data = _http_json("GET", CODEX_ACCOUNTS_API, headers=headers)
+    if status != 200 or not isinstance(data, dict):
+        return ""
+    accounts = data.get("accounts")
+    if not isinstance(accounts, dict):
+        return ""
+    pick = accounts.get("default")
+    if not isinstance(pick, dict):
+        pick = accounts.get(account_id)
+    if not isinstance(pick, dict):
+        pick = next((v for v in accounts.values() if isinstance(v, dict)), None)
+    if not isinstance(pick, dict):
+        return ""
+    entitlement = pick.get("entitlement") or {}
+    if not isinstance(entitlement, dict):
+        return ""
+    return _fmt_until(_parse_datetime(entitlement.get("expires_at")))
+
+
 def fetch_codex() -> list[Snapshot]:
     """Read the signed-in ChatGPT account's Codex allowance via its OAuth token."""
     if not CODEX_AUTH.is_file():
@@ -566,9 +646,15 @@ def fetch_codex() -> list[Snapshot]:
 
     # Detail = window countdown only (not plan_type — "plus 6d …" looked like expiry).
     plan = str(data.get("plan_type") or "").capitalize()
+    plan_until = _codex_plan_until(headers, str(account_id))
     rows = [
         Snapshot(
-            "Codex 5h", True, pct=pct, detail=_codex_window_reset(window), plan=plan
+            "Codex 5h",
+            True,
+            pct=pct,
+            detail=_codex_window_reset(window),
+            plan=plan,
+            plan_until=plan_until,
         )
     ]
 
@@ -923,7 +1009,49 @@ def _fetch_glm_reset_status(zcode_jwt: str, zai_tok: str) -> tuple[int, object]:
     return status, data
 
 
-def _glm_banked_resets() -> list[Snapshot]:
+def _glm_plan_until(business: str | None) -> str:
+    """GLM Coding Plan expiry from the z.ai subscription list.
+
+    `valid` is «<period-start>-<period-end>» console time (UTC+8). When the
+    next renewal boundary is still ahead (unpaid / pending switch), it is the
+    moment the current paid period ends — that date is the badge.
+    """
+    if not business:
+        return ""
+    status, data = _http_json(
+        "GET",
+        ZAI_SUBSCRIPTION_API,
+        headers={"Authorization": business, "Accept": "application/json"},
+    )
+    if status != 200 or not isinstance(data, dict):
+        return ""
+    subs = data.get("data")
+    if not isinstance(subs, list) or not subs:
+        return ""
+    sub = next(
+        (s for s in subs if isinstance(s, dict) and s.get("status") == "VALID"),
+        None,
+    )
+    if sub is None and isinstance(subs[0], dict):
+        sub = subs[0]
+    if not isinstance(sub, dict):
+        return ""
+    m = re.match(
+        r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})-(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})$",
+        str(sub.get("valid") or ""),
+    )
+    if m:
+        start = _parse_datetime(m.group(1))
+        end = _parse_datetime(m.group(2))
+        now = datetime.now().astimezone()
+        if start and start > now:
+            return _fmt_until(start)
+        if end:
+            return _fmt_until(end)
+    return _fmt_until(_parse_datetime(sub.get("nextRenewTime")))
+
+
+def _glm_banked_resets(business: str | None = None) -> list[Snapshot]:
     """Banked GLM Coding Plan reset cards (5h + weekly), ZCode inventory.
 
     Missing or expired ZCode credentials are not an error state for the
@@ -933,7 +1061,8 @@ def _glm_banked_resets() -> list[Snapshot]:
     if not tokens:
         return []
     zcode_jwt, zai_tok = tokens
-    business = _zai_business_token()
+    if business is None:
+        business = _zai_business_token()
     if business:
         zai_tok = business
     status, data = _fetch_glm_reset_status(zcode_jwt, zai_tok)
@@ -1003,8 +1132,12 @@ def fetch_glm() -> list[Snapshot]:
         return [Snapshot("GLM", False, error=message)]
     payload = data.get("data") or {}
     plan = str(payload.get("level") or "").capitalize()
-    five = Snapshot("GLM 5h", True, pct=0.0, detail="idle", plan=plan)
-    week = Snapshot("GLM wk", True, pct=0.0, plan=plan)
+    # One business-token mint per cycle feeds both the reset rows and the
+    # subscription expiry badge.
+    business = _zai_business_token()
+    plan_until = _glm_plan_until(business)
+    five = Snapshot("GLM 5h", True, pct=0.0, detail="idle", plan=plan, plan_until=plan_until)
+    week = Snapshot("GLM wk", True, pct=0.0, plan=plan, plan_until=plan_until)
     for lim in payload.get("limits") or []:
         # API returns CREDIT_LIMIT on coding plans; TOKENS_LIMIT is the legacy name.
         if lim.get("type") not in ("CREDIT_LIMIT", "TOKENS_LIMIT"):
@@ -1017,6 +1150,7 @@ def fetch_glm() -> list[Snapshot]:
                 pct=pct,
                 detail=_glm_window_reset(lim, idle_if_empty=True),
                 plan=plan,
+                plan_until=plan_until,
             )
         elif lim.get("unit") == 6:
             week = Snapshot(
@@ -1025,8 +1159,9 @@ def fetch_glm() -> list[Snapshot]:
                 pct=pct,
                 detail=_glm_window_reset(lim),
                 plan=plan,
+                plan_until=plan_until,
             )
-    return [five, week, *_glm_banked_resets()]
+    return [five, week, *_glm_banked_resets(business)]
 
 
 def fetch_kimi() -> list[Snapshot]:
@@ -1086,6 +1221,91 @@ def fetch_kimi() -> list[Snapshot]:
     return [five, week]
 
 
+OPENCODE_DB = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+DEEPSEEK_ROG_SPEND_CACHE = Path.home() / ".cache" / "llm-finance" / "deepseek_rog_spend.json"
+DEEPSEEK_ROG_CACHE_TTL_S = 300
+
+
+def _query_opencode_deepseek_spend(db_path: Path) -> tuple[float, float]:
+    if not db_path.is_file():
+        return 0.0, 0.0
+    now_ms = int(time.time() * 1000)
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
+        try:
+            cur = con.cursor()
+            cur.execute(
+                "SELECT "
+                "  SUM(CASE WHEN time_created >= ? THEN CAST(json_extract(data, '$.cost') AS REAL) ELSE 0 END), "
+                "  SUM(CAST(json_extract(data, '$.cost') AS REAL)) "
+                "FROM message "
+                "WHERE time_created >= ? AND json_extract(data, '$.providerID') = 'deepseek'",
+                (now_ms - 86400 * 1000, now_ms - 7 * 86400 * 1000),
+            )
+            row = cur.fetchone() or (0.0, 0.0)
+            return float(row[0] or 0.0), float(row[1] or 0.0)
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001
+        return 0.0, 0.0
+
+
+def _query_rog_deepseek_spend() -> tuple[float, float]:
+    """Read ROG OpenCode DeepSeek 24h/7d spend with 5-min cache and graceful offline fallback."""
+    cached: tuple[float, float] = (0.0, 0.0)
+    now = time.time()
+    if DEEPSEEK_ROG_SPEND_CACHE.is_file():
+        try:
+            c = json.loads(DEEPSEEK_ROG_SPEND_CACHE.read_text(encoding="utf-8"))
+            cached = (float(c.get("d1") or 0.0), float(c.get("d7") or 0.0))
+            if now - float(c.get("ts") or 0.0) < DEEPSEEK_ROG_CACHE_TTL_S:
+                return cached
+        except Exception:  # noqa: BLE001
+            pass
+
+    if platform.system() != "Darwin":
+        return 0.0, 0.0
+
+    remote_py = (
+        "import json,os,sqlite3,time\n"
+        "p=os.path.expanduser('~/.local/share/opencode/opencode.db')\n"
+        "now=int(time.time()*1000)\n"
+        "r=(0,0)\n"
+        "if os.path.isfile(p):\n"
+        "  con=sqlite3.connect(f'file:{p}?mode=ro',uri=True,timeout=3)\n"
+        "  r=con.execute(\"SELECT SUM(CASE WHEN time_created>=? THEN CAST(json_extract(data,'$.cost') AS REAL) ELSE 0 END),"
+        "SUM(CAST(json_extract(data,'$.cost') AS REAL)) FROM message WHERE time_created>=? AND json_extract(data,'$.providerID')='deepseek'\","
+        "(now-86400000,now-604800000)).fetchone() or (0,0)\n"
+        "  con.close()\n"
+        "print(json.dumps({'d1':float(r[0] or 0),'d7':float(r[1] or 0)}))\n"
+    )
+    try:
+        r = subprocess.run(
+            ["ssh", "-o", "ConnectTimeout=2", "-o", "BatchMode=yes", "rog", "python3 -"],
+            input=remote_py,
+            text=True,
+            capture_output=True,
+            timeout=6,
+            check=True,
+        )
+        data = json.loads(r.stdout.strip())
+        d1, d7 = float(data.get("d1") or 0.0), float(data.get("d7") or 0.0)
+        DEEPSEEK_ROG_SPEND_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        DEEPSEEK_ROG_SPEND_CACHE.write_text(
+            json.dumps({"ts": now, "d1": d1, "d7": d7}), encoding="utf-8"
+        )
+        return d1, d7
+    except Exception:  # noqa: BLE001
+        return cached
+
+
+def _deepseek_spend_totals() -> tuple[str, str]:
+    m1, m7 = _query_opencode_deepseek_spend(OPENCODE_DB)
+    r1, r7 = _query_rog_deepseek_spend()
+    t1, t7 = m1 + r1, m7 + r7
+    return (f"${t1:.2f}" if t1 > 0 else "$0.00", f"${t7:.2f}" if t7 > 0 else "$0.00")
+
+
 def fetch_deepseek() -> list[Snapshot]:
     key = os.environ.get("DEEPSEEK_API_KEY") or ""
     if not key:
@@ -1104,6 +1324,7 @@ def fetch_deepseek() -> list[Snapshot]:
     if not pick:
         return [Snapshot("DeepSeek", False, error="no balance", kind="balance")]
     total = float(pick.get("total_balance") or 0)
+    s24, s7d = _deepseek_spend_totals()
     return [
         Snapshot(
             "DeepSeek",
@@ -1111,6 +1332,8 @@ def fetch_deepseek() -> list[Snapshot]:
             kind="balance",
             amount=f"${total:.2f}",
             plan="PAYG",
+            spend_24h=s24,
+            spend_7d=s7d,
         )
     ]
 
@@ -1158,11 +1381,235 @@ def fetch_groq_stt() -> list[Snapshot]:
     ]
 
 
-FETCHERS = (fetch_codex, fetch_cursor, fetch_glm, fetch_kimi, fetch_deepseek, fetch_groq_stt)
+def _antigravity_token_expired(tok: dict) -> bool:
+    exp = (tok.get("token") or {}).get("expiry")
+    if not exp:
+        return False
+    try:
+        s = str(exp).replace("Z", "+00:00")
+        if "." in s:
+            head, tail = s.split(".", 1)
+            for sep in ("+", "-"):
+                if sep in tail:
+                    frac, tz = tail.split(sep, 1)
+                    s = f"{head}.{frac[:6]}{sep}{tz}"
+                    break
+        dt = datetime.fromisoformat(s)
+        return dt.astimezone(timezone.utc) <= datetime.now(timezone.utc)
+    except ValueError:
+        return False
+
+
+def _antigravity_load_token() -> dict | None:
+    if platform.system() == "Darwin":
+        try:
+            raw = subprocess.check_output(
+                [
+                    "security",
+                    "find-generic-password",
+                    "-s",
+                    ANTIGRAVITY_KEYCHAIN_SERVICE,
+                    "-a",
+                    ANTIGRAVITY_KEYCHAIN_ACCOUNT,
+                    "-w",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            ).strip()
+            if raw.startswith("go-keyring-base64:"):
+                raw = base64.b64decode(raw.removeprefix("go-keyring-base64:")).decode("utf-8")
+            tok = json.loads(raw)
+            if isinstance(tok, dict) and (tok.get("token") or {}).get("access_token"):
+                return tok
+        except Exception:  # noqa: BLE001
+            pass
+
+    candidates: list[Path] = []
+    t3_dir = Path.home() / ".t3" / "userdata" / "providers" / "antigravity"
+    if t3_dir.is_dir():
+        candidates.extend(sorted(t3_dir.glob("*/antigravity-acp/antigravity-oauth-token")))
+    candidates.append(Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token")
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            tok = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(tok, dict) and (tok.get("token") or {}).get("access_token"):
+                return tok
+        except (OSError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def _antigravity_refresh_via_acp() -> None:
+    for cand in (
+        Path.home() / ".local" / "bin" / "agy.real",
+        Path.home() / ".local" / "bin" / "agy",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            try:
+                p = subprocess.Popen(
+                    [str(cand), "acp", "--stdio"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                assert p.stdin and p.stdout
+                p.stdin.write(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {"protocolVersion": 1, "clientCapabilities": {}},
+                        }
+                    )
+                    + "\n"
+                )
+                p.stdin.flush()
+                p.stdout.readline()
+                p.stdin.write(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "authenticate",
+                            "params": {"methodId": "oauth-personal"},
+                        }
+                    )
+                    + "\n"
+                )
+                p.stdin.flush()
+                p.stdout.readline()
+                p.terminate()
+                try:
+                    p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+
+
+def fetch_antigravity() -> list[Snapshot]:
+    """Antigravity quotas from Cloud Code consumer endpoints (omits buckets not returned by API)."""
+    tok = _antigravity_load_token()
+    if tok and _antigravity_token_expired(tok):
+        _antigravity_refresh_via_acp()
+        tok = _antigravity_load_token() or tok
+    if not tok:
+        return [Snapshot("AGY", False, error="no agy auth")]
+
+    access = str((tok.get("token") or {}).get("access_token") or "")
+    headers = {"Authorization": f"Bearer {access}", "User-Agent": ANTIGRAVITY_UA}
+
+    st_sum, summary = _http_json(
+        "POST", f"{ANTIGRAVITY_API_BASE}:retrieveUserQuotaSummary", headers=headers, body={}
+    )
+    if st_sum == 401:
+        _antigravity_refresh_via_acp()
+        tok = _antigravity_load_token()
+        if not tok:
+            return [Snapshot("AGY", False, error="auth expired")]
+        access = str((tok.get("token") or {}).get("access_token") or "")
+        headers = {"Authorization": f"Bearer {access}", "User-Agent": ANTIGRAVITY_UA}
+        st_sum, summary = _http_json(
+            "POST", f"{ANTIGRAVITY_API_BASE}:retrieveUserQuotaSummary", headers=headers, body={}
+        )
+
+    st_rq, rq = _http_json(
+        "POST",
+        f"{ANTIGRAVITY_API_BASE}:retrieveUserQuota",
+        headers=headers,
+        body={"project": "aicode-consumers"},
+    )
+
+    gem_five: list[tuple[float, str | None]] = []
+    gem_week: list[tuple[float, str | None]] = []
+    tp_five: list[tuple[float, str | None]] = []
+    tp_week: list[tuple[float, str | None]] = []
+
+    if st_rq == 200 and isinstance(rq, dict):
+        gem_buckets = [
+            b
+            for b in (rq.get("buckets") or [])
+            if str(b.get("modelId") or "").startswith("gemini-")
+            and isinstance(b.get("remainingFraction"), (int, float))
+        ]
+        if gem_buckets:
+            worst = min(gem_buckets, key=lambda b: float(b["remainingFraction"]))
+            gem_five.append((float(worst["remainingFraction"]), worst.get("resetTime")))
+
+    if st_sum == 200 and isinstance(summary, dict):
+        for g in summary.get("groups") or []:
+            gname = str(g.get("displayName") or "").lower()
+            is_gemini = "gemini" in gname
+            for b in g.get("buckets") or []:
+                rf = b.get("remainingFraction")
+                if not isinstance(rf, (int, float)):
+                    continue
+                win = str(b.get("window") or "").lower()
+                bid = str(b.get("bucketId") or "").lower()
+                item = (float(rf), b.get("resetTime"))
+                if is_gemini or bid.startswith("gemini"):
+                    if win == "5h":
+                        gem_five.append(item)
+                    elif win == "weekly":
+                        gem_week.append(item)
+                else:
+                    if win == "5h":
+                        tp_five.append(item)
+                    elif win == "weekly":
+                        tp_week.append(item)
+
+    if not (gem_five or gem_week or tp_five or tp_week):
+        err = f"http {st_sum}/{st_rq}"
+        return [Snapshot("AGY", False, error=err)]
+
+    out: list[Snapshot] = []
+    for label, pool in (
+        ("AGY G 5h", gem_five),
+        ("AGY G wk", gem_week),
+        ("AGY 3p 5h", tp_five),
+        ("AGY 3p wk", tp_week),
+    ):
+        if not pool:
+            continue
+        rem, rt = min(pool, key=lambda x: x[0])
+        rem = max(0.0, min(1.0, rem))
+        out.append(
+            Snapshot(
+                label,
+                True,
+                pct=(1.0 - rem) * 100.0,
+                detail=_fmt_reset(rt),
+                plan="Pro",
+                reset_at=str(rt or ""),
+            )
+        )
+    return out
+
+
+FETCHERS = (
+    fetch_antigravity,
+    fetch_codex,
+    fetch_cursor,
+    fetch_glm,
+    fetch_kimi,
+    fetch_deepseek,
+    fetch_groq_stt,
+)
 
 
 def collect() -> Frame:
     order = (
+        "AGY G 5h",
+        "AGY G wk",
+        "AGY 3p 5h",
+        "AGY 3p wk",
+        "AGY",
         "Codex 5h",
         "Codex wk",
         "Codex rst",
@@ -1312,6 +1759,10 @@ def main(argv: list[str] | None = None) -> int:
                     "kind": r.kind,
                     "amount": r.amount,
                     "plan": r.plan,
+                    "planUntil": r.plan_until,
+                    "resetAt": r.reset_at,
+                    "spend24h": r.spend_24h,
+                    "spend7d": r.spend_7d,
                 }
                 for r in frame.rows
             ],

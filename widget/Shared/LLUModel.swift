@@ -11,7 +11,12 @@ struct ProviderRow: Codable, Identifiable {
     let kind: String      // quota | spend | count | balance
     let amount: String
     let plan: String?
+    let planUntil: String?
     let error: String?
+    var resetAt: String? = nil    // ISO-8601 UTC reset timestamp
+    var spend24h: String? = nil   // trailing 24h spend (DeepSeek)
+    var spend7d: String? = nil    // trailing 7d spend (DeepSeek)
+    var lastOkAt: Date? = nil   // pump bookkeeping: when this row last returned live data
 }
 
 struct LLUSnapshot: Codable {
@@ -19,18 +24,21 @@ struct LLUSnapshot: Codable {
     var providers: [ProviderRow]
 
     static let sample = LLUSnapshot(fetchedAt: Date(), providers: [
-        ProviderRow(name: "Codex 5h", ok: true, pct: 16, detail: "4h27m", kind: "quota", amount: "", plan: "Plus", error: ""),
-        ProviderRow(name: "Codex wk", ok: true, pct: 52, detail: "5d Nov 5", kind: "quota", amount: "", plan: "Plus", error: ""),
-        ProviderRow(name: "Codex rst", ok: true, pct: 0, detail: "6d Nov 7", kind: "count", amount: "1", plan: nil, error: ""),
-        ProviderRow(name: "Cursor", ok: true, pct: 78, detail: "11d Nov 12", kind: "spend", amount: "$353.02", plan: nil, error: ""),
-        ProviderRow(name: "Cursor API", ok: true, pct: 0, detail: "11d Nov 12", kind: "quota", amount: "", plan: nil, error: ""),
-        ProviderRow(name: "GLM 5h", ok: true, pct: 8, detail: "4h33m", kind: "quota", amount: "", plan: "Lite", error: ""),
-        ProviderRow(name: "GLM wk", ok: true, pct: 72, detail: "5d Nov 6", kind: "quota", amount: "", plan: "Lite", error: ""),
-        ProviderRow(name: "Kimi 5h", ok: true, pct: 0, detail: "", kind: "quota", amount: "", plan: nil, error: ""),
-        ProviderRow(name: "Kimi wk", ok: true, pct: 0, detail: "", kind: "quota", amount: "", plan: nil, error: ""),
-        ProviderRow(name: "DeepSeek", ok: true, pct: 0, detail: "", kind: "balance", amount: "$14.06", plan: "PAYG", error: ""),
-        ProviderRow(name: "Groq hr", ok: true, pct: 0, detail: "0m / 2h", kind: "quota", amount: "", plan: "Free", error: ""),
-        ProviderRow(name: "Groq day", ok: true, pct: 0, detail: "0m / 8h", kind: "quota", amount: "", plan: "Free", error: ""),
+        ProviderRow(name: "AGY G 5h", ok: true, pct: 5, detail: "4h55m", kind: "quota", amount: "", plan: "Pro", planUntil: nil, error: "", resetAt: "2026-12-10T01:28:33Z"),
+        ProviderRow(name: "AGY 3p 5h", ok: true, pct: 1, detail: "4h59m", kind: "quota", amount: "", plan: "Pro", planUntil: nil, error: "", resetAt: "2026-12-10T01:29:40Z"),
+        ProviderRow(name: "AGY 3p wk", ok: true, pct: 5, detail: "6d Dec 16", kind: "quota", amount: "", plan: "Pro", planUntil: nil, error: "", resetAt: "2026-12-16T13:47:09Z"),
+        ProviderRow(name: "Codex 5h", ok: true, pct: 16, detail: "4h27m", kind: "quota", amount: "", plan: "Plus", planUntil: "12 Nov", error: ""),
+        ProviderRow(name: "Codex wk", ok: true, pct: 52, detail: "5d Nov 5", kind: "quota", amount: "", plan: "Plus", planUntil: nil, error: ""),
+        ProviderRow(name: "Codex rst", ok: true, pct: 0, detail: "6d Nov 7", kind: "count", amount: "1", plan: nil, planUntil: nil, error: ""),
+        ProviderRow(name: "Cursor", ok: true, pct: 78, detail: "11d Nov 12", kind: "spend", amount: "$353.02", plan: nil, planUntil: "12 Nov", error: ""),
+        ProviderRow(name: "Cursor API", ok: true, pct: 0, detail: "11d Nov 12", kind: "quota", amount: "", plan: nil, planUntil: nil, error: ""),
+        ProviderRow(name: "GLM 5h", ok: true, pct: 8, detail: "4h33m", kind: "quota", amount: "", plan: "Lite", planUntil: "19 Nov", error: ""),
+        ProviderRow(name: "GLM wk", ok: true, pct: 72, detail: "5d Nov 6", kind: "quota", amount: "", plan: "Lite", planUntil: nil, error: ""),
+        ProviderRow(name: "Kimi 5h", ok: true, pct: 0, detail: "", kind: "quota", amount: "", plan: nil, planUntil: nil, error: ""),
+        ProviderRow(name: "Kimi wk", ok: true, pct: 0, detail: "", kind: "quota", amount: "", plan: nil, planUntil: nil, error: ""),
+        ProviderRow(name: "DeepSeek", ok: true, pct: 0, detail: "", kind: "balance", amount: "$26.55", plan: "PAYG", planUntil: nil, error: "", spend24h: "$2.82", spend7d: "$7.85"),
+        ProviderRow(name: "Groq hr", ok: true, pct: 0, detail: "0m / 2h", kind: "quota", amount: "", plan: "Free", planUntil: nil, error: ""),
+        ProviderRow(name: "Groq day", ok: true, pct: 0, detail: "0m / 8h", kind: "quota", amount: "", plan: "Free", planUntil: nil, error: ""),
     ])
 }
 
@@ -47,6 +55,7 @@ extension ProviderRow {
     var barIsGhost: Bool { kind == "balance" || kind == "count" }
 
     var groupName: String {
+        if name.hasPrefix("AGY") { return "AGY" }
         if name.hasPrefix("Codex") { return "CODEX" }
         if name.hasPrefix("Cursor") { return "CURSOR" }
         if name.hasPrefix("GLM") { return "GLM" }

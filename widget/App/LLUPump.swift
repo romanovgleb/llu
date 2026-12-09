@@ -32,14 +32,41 @@ enum LLUPump {
                 kind: p["kind"] as? String ?? "quota",
                 amount: p["amount"] as? String ?? "",
                 plan: p["plan"] as? String,
-                error: p["error"] as? String ?? "")
+                planUntil: p["planUntil"] as? String,
+                error: p["error"] as? String ?? "",
+                resetAt: (p["resetAt"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                spend24h: (p["spend24h"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                spend7d: (p["spend7d"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                lastOkAt: nil)
         }
         // Prefer writing partial success (some ok:false rows) over freezing the
         // last good snapshot when one provider is down.
         guard rows.contains(where: \.ok) else {
             throw FetchError(message: "llu --json returned no live providers")
         }
-        try SnapshotStore.write(LLUSnapshot(fetchedAt: Date(), providers: rows))
+        try SnapshotStore.write(
+            LLUSnapshot(fetchedAt: Date(), providers: stickify(rows, previous: SnapshotStore.load()))
+        )
+    }
+
+    /// A provider blip (tunnel hiccup, one bad cycle) must not paint the widget
+    /// red for a minute. Keep the previous good row while the outage is young;
+    /// after `stickyWindow` the error surfaces.
+    private static let stickyWindow: TimeInterval = 600
+
+    static func stickify(_ rows: [ProviderRow], previous: LLUSnapshot?) -> [ProviderRow] {
+        guard let previous else { return rows }
+        let now = Date()
+        return rows.map { row in
+            guard !row.ok,
+                  let prev = previous.providers.first(where: { $0.name == row.name }),
+                  prev.ok else { return row }
+            let lastOkAt = prev.lastOkAt ?? previous.fetchedAt
+            guard now.timeIntervalSince(lastOkAt) < stickyWindow else { return row }
+            var kept = prev
+            kept.lastOkAt = lastOkAt
+            return kept
+        }
     }
 
     private static func runLLU() throws -> String {

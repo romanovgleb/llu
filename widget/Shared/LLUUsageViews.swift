@@ -12,6 +12,7 @@ struct GroupMeta {
 
     static func `for`(_ key: String) -> GroupMeta {
         switch key {
+        case "AGY":      return GroupMeta(key: key, logo: "✦", name: "Antigravity", badge: "Pro")
         case "GLM":      return GroupMeta(key: key, logo: "Т", name: "GLM", badge: nil)
         case "DEEPSEEK": return GroupMeta(key: key, logo: "$", name: "DeepSeek", badge: nil)
         case "CODEX":    return GroupMeta(key: key, logo: "✳", name: "Codex", badge: nil)
@@ -39,9 +40,10 @@ struct UsageGroup: Identifiable {
 }
 
 enum WidgetLayout {
-    static let order = ["GLM", "DEEPSEEK", "CODEX", "CURSOR", "KIMI", "GROQ"]
+    static let order = ["AGY", "DEEPSEEK", "GLM", "CODEX", "CURSOR", "KIMI", "GROQ"]
 
     private static let windows: [String: [(String, String)]] = [
+        "AGY":      [("G5", "AGY G 5h"), ("Gw", "AGY G wk"), ("3p", "AGY 3p 5h"), ("wk", "AGY 3p wk")],
         "GLM":      [("5h", "GLM 5h"), ("wk", "GLM wk")],
         "DEEPSEEK": [("bal", "DeepSeek")],
         "CODEX":    [("5h", "Codex 5h"), ("wk", "Codex wk")],
@@ -63,7 +65,20 @@ enum WidgetLayout {
                 }
             }
             let errors = groupRows.filter { !$0.ok && !$0.name.hasSuffix("rst") }
-            let badge = groupRows.compactMap(\.plan).first(where: { !$0.isEmpty }) ?? meta.badge
+            // «Lite | 19 Nov»: plan label (or provider fallback) + expiry date.
+            let planName = groupRows.compactMap(\.plan).first(where: { !$0.isEmpty }) ?? meta.badge
+            let until = groupRows.compactMap(\.planUntil).first(where: { !$0.isEmpty })
+            let badge: String?
+            switch (planName, until) {
+            case (let name?, let date?) where !name.isEmpty && !date.isEmpty:
+                badge = "\(name) | \(date)"
+            case (let name?, nil) where !name.isEmpty:
+                badge = name
+            case (nil, let date?):
+                badge = date
+            default:
+                badge = nil
+            }
             return UsageGroup(
                 id: key,
                 meta: meta,
