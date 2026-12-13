@@ -74,7 +74,7 @@ CODEX_ACCOUNTS_API = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-
 ZAI_SUBSCRIPTION_API = "https://api.z.ai/api/biz/subscription/list"
 # Antigravity (Google Cloud Code Assist) consumer quota APIs.
 ANTIGRAVITY_API_BASE = "https://daily-cloudcode-pa.googleapis.com/v1internal"
-ANTIGRAVITY_UA = "antigravity/1.5.27"
+ANTIGRAVITY_FALLBACK_VER = "1.5.30"
 ANTIGRAVITY_KEYCHAIN_SERVICE = "gemini"
 ANTIGRAVITY_KEYCHAIN_ACCOUNT = "antigravity"
 TIMEOUT_S = 15
@@ -1493,8 +1493,63 @@ def _antigravity_refresh_via_acp() -> None:
             return
 
 
+def _antigravity_user_agent() -> str:
+    """Standard Antigravity CLI User-Agent matching the locally installed agy binary.
+
+    daily-cloudcode-pa:retrieveUserQuotaSummary omits the Gemini Models group
+    (gemini-5h + gemini-weekly) for legacy short UAs like `antigravity/1.5.27`.
+    """
+    ver = ANTIGRAVITY_FALLBACK_VER
+    for cand in (
+        Path.home() / ".local" / "bin" / "agy.real",
+        Path.home() / ".local" / "bin" / "agy",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            try:
+                out = subprocess.check_output(
+                    [str(cand), "--version"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                ).strip()
+                m = re.search(r"\b(\d+\.\d+\.\d+)\b", out)
+                if m:
+                    ver = m.group(1)
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+    sys_name = platform.system().lower()
+    os_type = "darwin" if sys_name == "darwin" else ("win32" if sys_name == "windows" else "linux")
+    mach = platform.machine().lower()
+    arch = "arm64" if mach in ("arm64", "aarch64") else "amd64"
+    return f"antigravity/cli/{ver} (aidev_client; os_type={os_type}; arch={arch})"
+
+
+def _antigravity_plan_label(headers: dict[str, str]) -> str:
+    st, data = _http_json(
+        "POST",
+        f"{ANTIGRAVITY_API_BASE}:loadCodeAssist",
+        headers=headers,
+        body={"metadata": {"ideType": "ANTIGRAVITY"}},
+    )
+    if st != 200 or not isinstance(data, dict):
+        return "Pro"
+    paid_id = str(((data.get("paidTier") or {}).get("id")) or "").lower()
+    paid_name = str(((data.get("paidTier") or {}).get("name")) or "")
+    cur_id = str(((data.get("currentTier") or {}).get("id")) or "").lower()
+    if "ultra" in paid_id or "ultra" in paid_name.lower():
+        return "Ultra"
+    if "pro" in paid_id or "pro" in paid_name.lower():
+        return "Pro"
+    if "plus" in paid_id or "plus" in paid_name.lower():
+        return "Plus"
+    if "free" in cur_id:
+        return "Free"
+    return "Pro"
+
+
 def fetch_antigravity() -> list[Snapshot]:
-    """Antigravity quotas from Cloud Code consumer endpoints (omits buckets not returned by API)."""
+    """Antigravity quotas from Cloud Code consumer endpoints."""
     tok = _antigravity_load_token()
     if tok and _antigravity_token_expired(tok):
         _antigravity_refresh_via_acp()
@@ -1502,11 +1557,15 @@ def fetch_antigravity() -> list[Snapshot]:
     if not tok:
         return [Snapshot("AGY", False, error="no agy auth")]
 
+    ua = _antigravity_user_agent()
     access = str((tok.get("token") or {}).get("access_token") or "")
-    headers = {"Authorization": f"Bearer {access}", "User-Agent": ANTIGRAVITY_UA}
+    headers = {"Authorization": f"Bearer {access}", "User-Agent": ua}
 
     st_sum, summary = _http_json(
-        "POST", f"{ANTIGRAVITY_API_BASE}:retrieveUserQuotaSummary", headers=headers, body={}
+        "POST",
+        f"{ANTIGRAVITY_API_BASE}:retrieveUserQuotaSummary",
+        headers=headers,
+        body={"project": "aicode-consumers"},
     )
     if st_sum == 401:
         _antigravity_refresh_via_acp()
@@ -1514,33 +1573,18 @@ def fetch_antigravity() -> list[Snapshot]:
         if not tok:
             return [Snapshot("AGY", False, error="auth expired")]
         access = str((tok.get("token") or {}).get("access_token") or "")
-        headers = {"Authorization": f"Bearer {access}", "User-Agent": ANTIGRAVITY_UA}
+        headers = {"Authorization": f"Bearer {access}", "User-Agent": ua}
         st_sum, summary = _http_json(
-            "POST", f"{ANTIGRAVITY_API_BASE}:retrieveUserQuotaSummary", headers=headers, body={}
+            "POST",
+            f"{ANTIGRAVITY_API_BASE}:retrieveUserQuotaSummary",
+            headers=headers,
+            body={"project": "aicode-consumers"},
         )
-
-    st_rq, rq = _http_json(
-        "POST",
-        f"{ANTIGRAVITY_API_BASE}:retrieveUserQuota",
-        headers=headers,
-        body={"project": "aicode-consumers"},
-    )
 
     gem_five: list[tuple[float, str | None]] = []
     gem_week: list[tuple[float, str | None]] = []
     tp_five: list[tuple[float, str | None]] = []
     tp_week: list[tuple[float, str | None]] = []
-
-    if st_rq == 200 and isinstance(rq, dict):
-        gem_buckets = [
-            b
-            for b in (rq.get("buckets") or [])
-            if str(b.get("modelId") or "").startswith("gemini-")
-            and isinstance(b.get("remainingFraction"), (int, float))
-        ]
-        if gem_buckets:
-            worst = min(gem_buckets, key=lambda b: float(b["remainingFraction"]))
-            gem_five.append((float(worst["remainingFraction"]), worst.get("resetTime")))
 
     if st_sum == 200 and isinstance(summary, dict):
         for g in summary.get("groups") or []:
@@ -1552,6 +1596,8 @@ def fetch_antigravity() -> list[Snapshot]:
                     continue
                 win = str(b.get("window") or "").lower()
                 bid = str(b.get("bucketId") or "").lower()
+                if "argon" in gname or "argon" in bid:
+                    continue
                 item = (float(rf), b.get("resetTime"))
                 if is_gemini or bid.startswith("gemini"):
                     if win == "5h":
@@ -1564,10 +1610,30 @@ def fetch_antigravity() -> list[Snapshot]:
                     elif win == "weekly":
                         tp_week.append(item)
 
+    st_rq = 0
+    if not (gem_five or gem_week):
+        st_rq, rq = _http_json(
+            "POST",
+            f"{ANTIGRAVITY_API_BASE}:retrieveUserQuota",
+            headers=headers,
+            body={"project": "aicode-consumers"},
+        )
+        if st_rq == 200 and isinstance(rq, dict):
+            gem_buckets = [
+                b
+                for b in (rq.get("buckets") or [])
+                if str(b.get("modelId") or "").startswith("gemini-")
+                and isinstance(b.get("remainingFraction"), (int, float))
+            ]
+            if gem_buckets:
+                worst = min(gem_buckets, key=lambda b: float(b["remainingFraction"]))
+                gem_five.append((float(worst["remainingFraction"]), worst.get("resetTime")))
+
     if not (gem_five or gem_week or tp_five or tp_week):
         err = f"http {st_sum}/{st_rq}"
         return [Snapshot("AGY", False, error=err)]
 
+    plan = _antigravity_plan_label(headers)
     out: list[Snapshot] = []
     for label, pool in (
         ("AGY G 5h", gem_five),
@@ -1585,7 +1651,7 @@ def fetch_antigravity() -> list[Snapshot]:
                 True,
                 pct=(1.0 - rem) * 100.0,
                 detail=_fmt_reset(rt),
-                plan="Pro",
+                plan=plan,
                 reset_at=str(rt or ""),
             )
         )
