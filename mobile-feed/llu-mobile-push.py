@@ -24,7 +24,7 @@ SOTA_LIVE_CHECK_CACHE = CACHE_DIR / "sota_live_check.json"
 SOTA_CHOSEN_PATH = Path.home() / ".agents" / "skills" / "network-setup" / "sota-proxy" / "runtime" / "chosen.json"
 LASTGASP_PATH = Path("/var/lib/rog-remote/lastgasp.json")
 T3_STATE_DB = Path.home() / ".t3" / "userdata" / "statev2.sqlite"
-T3_ACTIVE_STATUSES = ("queued", "preparing", "starting", "running", "waiting")
+T3_ACTIVE_STATUSES = ("queued", "preparing", "starting", "running")
 OPENCODE_DB = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
 SECRETS_ENV = Path.home() / ".agents" / "skills" / ".secrets" / ".env"
 FEED_ENV = Path.home() / ".config" / "llu-mobile" / "feed.env"
@@ -111,9 +111,17 @@ def _count_rog_agents() -> int:
             con.execute("PRAGMA busy_timeout=1500")
             marks = ",".join("?" for _ in T3_ACTIVE_STATUSES)
             row = con.execute(
-                f"SELECT COUNT(*) FROM orchestration_v2_projection_runs r "
+                f"SELECT COUNT(DISTINCT r.thread_id) "
+                f"FROM orchestration_v2_projection_runs r "
                 f"JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id "
-                f"WHERE r.status IN ({marks}) AND t.deleted_at IS NULL",
+                f"WHERE r.status IN ({marks}) "
+                f"  AND r.completed_at IS NULL "
+                f"  AND t.deleted_at IS NULL "
+                f"  AND t.archived_at IS NULL "
+                f"  AND r.ordinal = ("
+                f"    SELECT MAX(r2.ordinal) FROM orchestration_v2_projection_runs r2 "
+                f"    WHERE r2.thread_id = r.thread_id"
+                f"  )",
                 T3_ACTIVE_STATUSES,
             ).fetchone()
             return int(row[0]) if row else 0

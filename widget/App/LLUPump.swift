@@ -203,10 +203,17 @@ enum LLUPump {
         sqlite3_exec(handle, "PRAGMA query_only=ON;", nil, nil, nil)
 
         let sql = """
-        SELECT COUNT(*) FROM orchestration_v2_projection_runs r
+        SELECT COUNT(DISTINCT r.thread_id)
+        FROM orchestration_v2_projection_runs r
         JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
-        WHERE r.status IN ('queued','preparing','starting','running','waiting')
-          AND t.deleted_at IS NULL;
+        WHERE r.status IN ('queued','preparing','starting','running')
+          AND r.completed_at IS NULL
+          AND t.deleted_at IS NULL
+          AND t.archived_at IS NULL
+          AND r.ordinal = (
+            SELECT MAX(r2.ordinal) FROM orchestration_v2_projection_runs r2
+            WHERE r2.thread_id = r.thread_id
+          );
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let s = stmt else {
