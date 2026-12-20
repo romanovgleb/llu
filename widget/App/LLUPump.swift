@@ -90,15 +90,25 @@ enum LLUPump {
         mergedHosts["mac"] = macStat
 
         let mergedSota = edgeSnap?.sota ?? previous?.sota
+        let localSota = SotaClashClient.fetchState()
 
         try SnapshotStore.write(
             LLUSnapshot(
                 fetchedAt: Date(),
                 providers: stickify(rows, previous: previous),
                 hosts: mergedHosts,
-                sota: mergedSota
+                sota: mergedSota,
+                macSotaActive: localSota?.active ?? previous?.macSotaActive,
+                macSotaResolved: localSota?.resolved ?? previous?.macSotaResolved
             )
         )
+    }
+
+    static func updateMacSotaInSnapshot(active: String, resolved: String?) {
+        guard var snap = SnapshotStore.load() else { return }
+        snap.macSotaActive = active
+        snap.macSotaResolved = resolved
+        try? SnapshotStore.write(snap)
     }
 
     static func stickify(_ rows: [ProviderRow], previous: LLUSnapshot?) -> [ProviderRow] {

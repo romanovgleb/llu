@@ -25,6 +25,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme?.lowercased() == "lluwidget" {
+            SotaPickerController.shared.show()
+            return
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        SotaPickerController.shared.show()
+        return true
+    }
+
     func refresh() {
         pumpQueue.async { [weak self] in
             guard let self else { return }

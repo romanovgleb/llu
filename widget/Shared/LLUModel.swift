@@ -62,6 +62,8 @@ struct LLUSnapshot: Codable {
     var providers: [ProviderRow]
     var hosts: [String: HostStat]? = nil
     var sota: SotaStatus? = nil
+    var macSotaActive: String? = nil
+    var macSotaResolved: String? = nil
 
     static let sample: LLUSnapshot = {
         let now = Int(Date().timeIntervalSince1970)
