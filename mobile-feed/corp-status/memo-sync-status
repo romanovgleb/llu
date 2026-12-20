@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Long-lived host status reporter for personal memo sync."""
+from __future__ import annotations
+
+import json
+import os
+import random
+import signal
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ENV_PATH = Path.home() / ".config" / "memo-sync" / "status.env"
+SPOOL_DIR = Path.home() / ".local" / "state" / "corp-sync" / "spool"
+RUNNING_SPOOL_DIR = SPOOL_DIR / "running"
+STATUS_SPOOL_DIR = SPOOL_DIR / "status"
+_STOP = False
+
+
+def _handle_signal(_signum: int, _frame: object) -> None:
+    global _STOP
+    _STOP = True
+
+
+def _load_env(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def _read_cpu_raw() -> tuple[int, int]:
+    parts = [int(x) for x in Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0].split()[1:]]
+    idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+    return idle, sum(parts)
+
+
+def _read_ram_pct() -> int:
+    mi: dict[str, int] = {}
+    for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            tok = v.strip().split()
+            if tok and tok[0].isdigit():
+                mi[k] = int(tok[0])
+    tot = mi.get("MemTotal", 0)
+    avail = mi.get("MemAvailable", 0)
+    if tot <= 0:
+        return 0
+    return max(0, min(100, int(round(100.0 * (1.0 - avail / tot)))))
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _count_active_jobs() -> int:
+    if not RUNNING_SPOOL_DIR.is_dir():
+        return 0
+    count = 0
+    try:
+        entries = list(RUNNING_SPOOL_DIR.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        if (STATUS_SPOOL_DIR / f"{entry.name}.json").is_file():
+            continue
+        pid_file = entry / "job.pid"
+        if not pid_file.is_file():
+            continue
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            continue
+        if _pid_alive(pid):
+            count += 1
+    return count
+
+
+def _send_via(url: str, token: str, route: str, body: bytes) -> tuple[int, str]:
+    handlers = [urllib.request.ProxyHandler({"http": route, "https": route})] if route else []
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "memo-sync-status/1.0",
+        },
+        method="PUT",
+    )
+    try:
+        with opener.open(req, timeout=10) as resp:
+            return resp.status, ""
+    except urllib.error.HTTPError as exc:
+        return exc.code, f"HTTP {exc.code}"
+    except Exception as exc:
+        return 0, f"{type(exc).__name__}: {str(exc)[:100]}"
+
+
+def _send(url: str, token: str, routes: list[str], cpu: int, ram: int, agents: int) -> tuple[bool, str]:
+    body = json.dumps(
+        {"cpu": cpu, "ram": ram, "agents": agents, "ts": int(time.time())},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    last_err = ""
+    for route in routes:
+        code, err = _send_via(url, token, route, body)
+        if code == 200:
+            return True, f"ok via {route or 'direct'}"
+        last_err = f"{route or 'direct'}: {err}"
+    return False, last_err
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    once = "--once" in sys.argv[1:]
+    cfg = _load_env(ENV_PATH)
+    url = cfg.get("MEMO_STATUS_URL") or os.environ.get("MEMO_STATUS_URL", "")
+    token = cfg.get("MEMO_STATUS_TOKEN") or os.environ.get("MEMO_STATUS_TOKEN", "")
+    routes_raw = cfg.get("MEMO_STATUS_ROUTES") or cfg.get("MEMO_STATUS_ROUTE") or os.environ.get("MEMO_STATUS_ROUTES", "http://127.0.0.1:12081,http://127.0.0.1:11081")
+    routes = [r.strip() for r in routes_raw.split(",") if r.strip()]
+    interval_s = max(60, int(cfg.get("MEMO_STATUS_INTERVAL_S") or os.environ.get("MEMO_STATUS_INTERVAL_S", "180")))
+    if not url or not token:
+        sys.stderr.write("memo-sync-status: missing MEMO_STATUS_URL or MEMO_STATUS_TOKEN\n")
+        return 1
+
+    prev_idle, prev_total = _read_cpu_raw()
+    time.sleep(1.0)
+
+    while not _STOP:
+        try:
+            idle, total = _read_cpu_raw()
+            dt = max(1, total - prev_total)
+            di = max(0, idle - prev_idle)
+            cpu = max(0, min(100, int(round(100.0 * (1.0 - di / dt)))))
+            prev_idle, prev_total = idle, total
+            ram = _read_ram_pct()
+            agents = _count_active_jobs()
+            ok, msg = _send(url, token, routes, cpu, ram, agents)
+            if once:
+                print(f"cpu={cpu} ram={ram} agents={agents} {msg}")
+                return 0 if ok else 1
+        except Exception as exc:
+            if once:
+                sys.stderr.write(f"err: {exc}\n")
+                return 1
+
+        sleep_for = interval_s + random.randint(0, 25)
+        for _ in range(sleep_for):
+            if _STOP:
+                break
+            time.sleep(1.0)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

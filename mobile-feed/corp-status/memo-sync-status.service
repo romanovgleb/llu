@@ -1,0 +1,14 @@
+[Unit]
+Description=Personal memo sync host status reporter
+After=network-online.target sota-singbox.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/memo-sync-status
+Restart=on-failure
+RestartSec=30
+Nice=15
+MemoryMax=48M
+
+[Install]
+WantedBy=default.target
