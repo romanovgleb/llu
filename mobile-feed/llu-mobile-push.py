@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""Push compact Antigravity + DeepSeek + host load + Sota AGY snapshot to edge."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+CACHE_DIR = Path.home() / ".cache" / "llu-mobile"
+LAST_GOOD_PATH = CACHE_DIR / "last_good.json"
+MAC_SPEND_CACHE = CACHE_DIR / "mac_spend.json"
+OPENCODE_USAGE_CACHE = CACHE_DIR / "opencode_usage_cache.json"
+ROG_CPU_PREV_PATH = CACHE_DIR / "rog_cpu_prev.json"
+SOTA_AGY_CACHE_PATH = CACHE_DIR / "sota_agy_nodes.json"
+SOTA_LIVE_CHECK_CACHE = CACHE_DIR / "sota_live_check.json"
+SOTA_CHOSEN_PATH = Path.home() / ".agents" / "skills" / "network-setup" / "sota-proxy" / "runtime" / "chosen.json"
+LASTGASP_PATH = Path("/var/lib/rog-remote/lastgasp.json")
+T3_STATE_DB = Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+T3_ACTIVE_STATUSES = ("queued", "preparing", "starting", "running", "waiting")
+OPENCODE_DB = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+SECRETS_ENV = Path.home() / ".agents" / "skills" / ".secrets" / ".env"
+FEED_ENV = Path.home() / ".config" / "llu-mobile" / "feed.env"
+AGY_BRIDGE = Path.home() / ".local" / "bin" / "agy-usage-bridge.py"
+STICKY_TTL_S = 600
+MAC_SPEND_TTL_S = 300
+OPENCODE_CACHE_TTL_S = 300
+LIVE_SOTA_CHECK_TTL_S = 600
+BLOCKED_GOOGLE_GL = frozenset({"RU", "BY", "CN", "HK", "MO", "IR", "KP", "SY", "CU"})
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+
+
+def _load_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def _http_json(method: str, url: str, headers: dict[str, str], body: bytes | None = None, timeout: int = 10) -> tuple[int, dict | None]:
+    for attempt in range(2):
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                return resp.status, json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as e:
+            return e.code, None
+        except Exception:
+            if attempt == 0:
+                time.sleep(1.0)
+                continue
+            return 0, None
+    return 0, None
+
+
+def _stat_sig(path: Path) -> list[int] | None:
+    try:
+        st = path.stat()
+        return [st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+
+
+def _opencode_db_signature(db_path: Path) -> dict[str, object] | None:
+    db_sig = _stat_sig(db_path)
+    if db_sig is None:
+        return None
+    return {
+        "db_path": str(db_path),
+        "db": db_sig,
+        "wal": _stat_sig(Path(f"{db_path}-wal")),
+    }
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _count_rog_agents() -> int:
+    """Strictly read-only count of active T3 runs (<1 ms, mode=ro, query_only=ON)."""
+    if not T3_STATE_DB.is_file():
+        return 0
+    try:
+        uri = T3_STATE_DB.resolve().as_uri() + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=2.0, isolation_level=None)
+        try:
+            con.execute("PRAGMA query_only=ON")
+            con.execute("PRAGMA busy_timeout=1500")
+            marks = ",".join("?" for _ in T3_ACTIVE_STATUSES)
+            row = con.execute(
+                f"SELECT COUNT(*) FROM orchestration_v2_projection_runs r "
+                f"JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id "
+                f"WHERE r.status IN ({marks}) AND t.deleted_at IS NULL",
+                T3_ACTIVE_STATUSES,
+            ).fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            con.close()
+    except Exception:
+        return 0
+
+
+def _read_rog_host_stats(now: float) -> dict:
+    """Zero-sleep <1 ms ROG CPU% (delta across 60s ticks) + RAM% from /proc."""
+    cpu_pct = 0
+    try:
+        parts = [int(x) for x in Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0].split()[1:]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        total = sum(parts)
+        prev = None
+        if ROG_CPU_PREV_PATH.is_file():
+            try:
+                prev = json.loads(ROG_CPU_PREV_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                prev = None
+        if prev and isinstance(prev, dict) and total > int(prev.get("total", 0)):
+            dt = total - int(prev["total"])
+            di = idle - int(prev["idle"])
+            cpu_pct = max(0, min(100, int(round(100.0 * (1.0 - di / dt)))))
+        else:
+            # First tick fallback: load1 / nproc
+            load1 = os.getloadavg()[0]
+            ncpu = os.cpu_count() or 1
+            cpu_pct = max(0, min(100, int(round(100.0 * load1 / ncpu))))
+        _atomic_write_json(ROG_CPU_PREV_PATH, {"idle": idle, "total": total, "ts": int(now)})
+    except Exception:
+        pass
+
+    ram_pct = 0
+    try:
+        mi: dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                tok = v.strip().split()
+                if tok and tok[0].isdigit():
+                    mi[k] = int(tok[0])
+        tot = mi.get("MemTotal", 0)
+        avail = mi.get("MemAvailable", 0)
+        if tot > 0:
+            ram_pct = max(0, min(100, int(round(100.0 * (1.0 - avail / tot)))))
+    except Exception:
+        pass
+
+    return {"cpu": cpu_pct, "ram": ram_pct, "agents": _count_rog_agents(), "ts": int(now)}
+
+
+def _fetch_edge_hosts(feed_url: str, write_tok: str) -> dict:
+    """Read host pings (corp, mac) stored on edge via /llu-api/hosts."""
+    base = feed_url.rsplit("/", 1)[0]
+    hosts_url = f"{base}/hosts"
+    status, data = _http_json(
+        "GET",
+        hosts_url,
+        headers={"Authorization": f"Bearer {write_tok}", "User-Agent": "llu-mobile-push/1.0"},
+        timeout=5,
+    )
+    if status == 200 and isinstance(data, dict):
+        return data
+    return {}
+
+
+def _quick_live_sota_check(server: str, now: float) -> dict | None:
+    """Lightweight single-node Google GL check on :12081 when active node changes."""
+    if SOTA_LIVE_CHECK_CACHE.is_file():
+        try:
+            c = json.loads(SOTA_LIVE_CHECK_CACHE.read_text(encoding="utf-8"))
+            if c.get("server") == server and 0 <= (now - float(c.get("ts") or 0)) < LIVE_SOTA_CHECK_TTL_S:
+                return c
+        except Exception:
+            pass
+    try:
+        op = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": "http://127.0.0.1:12081", "https": "http://127.0.0.1:12081"})
+        )
+        req = urllib.request.Request(
+            "https://www.youtube.com/",
+            headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
+        )
+        with op.open(req, timeout=4) as r:
+            body = r.read(90000).decode("utf-8", "replace")
+            m = re.search(r'"GL":"([A-Z]{2})"', body)
+            gl = m.group(1).upper() if m else None
+        res = {
+            "server": server,
+            "gl": gl,
+            "ok": bool(gl) and (gl not in BLOCKED_GOOGLE_GL),
+            "ts": int(now),
+        }
+        _atomic_write_json(SOTA_LIVE_CHECK_CACHE, res)
+        return res
+    except Exception:
+        return None
+
+
+def _read_sota_status(now: float) -> dict:
+    """Zero-cost read of ROG active Sota node + cached ping-sorted AGY-eligible nodes."""
+    active_code = ""
+    active_server = ""
+    if SOTA_CHOSEN_PATH.is_file():
+        try:
+            c = json.loads(SOTA_CHOSEN_PATH.read_text(encoding="utf-8"))
+            active_code = str(c.get("shortname") or "").upper()
+        except Exception:
+            pass
+    if LASTGASP_PATH.is_file():
+        try:
+            lg = json.loads(LASTGASP_PATH.read_text(encoding="utf-8"))
+            node = str(lg.get("node") or "")
+            active_server = node.split(":")[0] if node else ""
+        except Exception:
+            pass
+
+    cached: dict = {}
+    if SOTA_AGY_CACHE_PATH.is_file():
+        try:
+            cached = json.loads(SOTA_AGY_CACHE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            cached = {}
+
+    act_cached = cached.get("active") if isinstance(cached.get("active"), dict) else {}
+    agy_nodes = cached.get("agy_nodes") if isinstance(cached.get("agy_nodes"), list) else []
+    probed_epoch = int(cached.get("probed_epoch") or 0)
+
+    active_ok = act_cached.get("ok")
+    active_ms = act_cached.get("ms")
+    active_gl = act_cached.get("gl")
+
+    # If active server changed since last 3h probe, verify live node with 1 tiny zero-auth check.
+    cached_srv = str(act_cached.get("server") or "")
+    if active_server and active_server != cached_srv:
+        q = _quick_live_sota_check(active_server, now)
+        if q is not None:
+            active_ok = q.get("ok")
+            active_gl = q.get("gl")
+            active_ms = None
+
+    if not active_code and active_gl:
+        active_code = str(active_gl)
+    if not active_code and act_cached.get("code"):
+        active_code = str(act_cached["code"])
+
+    compact_nodes = [
+        {"code": str(n["code"]), "ms": int(n["ms"])}
+        for n in agy_nodes[:8]
+        if isinstance(n, dict) and n.get("code") and n.get("ms") is not None
+    ]
+
+    return {
+        "active": active_code or "?",
+        "active_ok": bool(active_ok) if active_ok is not None else None,
+        "active_ms": int(active_ms) if isinstance(active_ms, (int, float)) else None,
+        "active_gl": active_gl or "",
+        "server": active_server,
+        "agy_nodes": compact_nodes,
+        "probed_epoch": probed_epoch,
+    }
+
+
+def _query_local_opencode_spend(db_path: Path, cache_path: Path | None = None) -> tuple[float, float]:
+    if not db_path.is_file():
+        return 0.0, 0.0
+    sig = _opencode_db_signature(db_path)
+    if sig is None:
+        return 0.0, 0.0
+    now = time.time()
+    cpath = OPENCODE_USAGE_CACHE if cache_path is None else cache_path
+    if cpath.is_file():
+        try:
+            c = json.loads(cpath.read_text(encoding="utf-8"))
+            if (
+                isinstance(c, dict)
+                and c.get("sig") == sig
+                and 0 <= (now - float(c.get("ts") or 0.0)) < OPENCODE_CACHE_TTL_S
+            ):
+                return float(c.get("d1") or 0.0), float(c.get("d7") or 0.0)
+        except Exception:
+            pass
+
+    now_ms = int(now * 1000)
+    try:
+        uri_path = urllib.parse.quote(str(db_path.resolve()), safe="/")
+        con = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True, timeout=3)
+        try:
+            row = con.execute(
+                "SELECT "
+                "  SUM(CASE WHEN time_created >= ? THEN CAST(json_extract(data, '$.cost') AS REAL) ELSE 0 END), "
+                "  SUM(CAST(json_extract(data, '$.cost') AS REAL)) "
+                "FROM message "
+                "WHERE time_created >= ? AND json_extract(data, '$.providerID') = 'deepseek'",
+                (now_ms - 86400 * 1000, now_ms - 7 * 86400 * 1000),
+            ).fetchone() or (0.0, 0.0)
+            d1, d7 = float(row[0] or 0.0), float(row[1] or 0.0)
+        finally:
+            con.close()
+    except Exception:
+        return 0.0, 0.0
+
+    _atomic_write_json(cpath, {"ts": now, "sig": sig, "d1": d1, "d7": d7})
+    return d1, d7
+
+
+MAC_SSH_CMD = ["ssh", "-o", "ConnectTimeout=2", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "mac"]
+
+
+def _query_mac_opencode_spend() -> tuple[float, float]:
+    now = time.time()
+    cached = (0.0, 0.0)
+    if MAC_SPEND_CACHE.is_file():
+        try:
+            c = json.loads(MAC_SPEND_CACHE.read_text(encoding="utf-8"))
+            cached = (float(c.get("d1") or 0.0), float(c.get("d7") or 0.0))
+            if now - float(c.get("ts") or 0.0) < MAC_SPEND_TTL_S:
+                return cached
+        except Exception:
+            pass
+    remote_py = (
+        "import json,os,sqlite3,time\n"
+        "p=os.path.expanduser('~/.local/share/opencode/opencode.db')\n"
+        "now=int(time.time()*1000)\n"
+        "r=(0,0)\n"
+        "if os.path.isfile(p):\n"
+        "  con=sqlite3.connect(f'file:{p}?mode=ro',uri=True,timeout=3)\n"
+        "  r=con.execute(\"SELECT SUM(CASE WHEN time_created>=? THEN CAST(json_extract(data,'$.cost') AS REAL) ELSE 0 END),"
+        "SUM(CAST(json_extract(data,'$.cost') AS REAL)) FROM message WHERE time_created>=? AND json_extract(data,'$.providerID')='deepseek'\","
+        "(now-86400000,now-604800000)).fetchone() or (0,0)\n"
+        "  con.close()\n"
+        "print(json.dumps({'d1':float(r[0] or 0),'d7':float(r[1] or 0)}))\n"
+    )
+    try:
+        res = subprocess.run(
+            MAC_SSH_CMD + ["python3 -"],
+            input=remote_py,
+            text=True,
+            capture_output=True,
+            timeout=6,
+            check=True,
+        )
+        d = json.loads(res.stdout.strip())
+        d1, d7 = float(d.get("d1") or 0.0), float(d.get("d7") or 0.0)
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        MAC_SPEND_CACHE.write_text(json.dumps({"ts": now, "d1": d1, "d7": d7}), encoding="utf-8")
+        return d1, d7
+    except Exception:
+        return cached
+
+
+def fetch_agy() -> dict:
+    if not AGY_BRIDGE.is_file():
+        return {"ok": False, "error": "no bridge"}
+    try:
+        res = subprocess.run(
+            ["python3", str(AGY_BRIDGE), "--json"],
+            text=True,
+            capture_output=True,
+            timeout=20,
+            check=True,
+        )
+        payload = json.loads(res.stdout)
+    except Exception as e:
+        return {"ok": False, "error": f"agy err: {type(e).__name__}"}
+
+    groups = ((payload.get("command") or {}).get("data") or {}).get("groups") or []
+    out: dict[str, object] = {"ok": False, "error": ""}
+    mapping = {
+        "gemini-5h": "gem_5h",
+        "gemini-weekly": "gem_wk",
+        "3p-5h": "tp_5h",
+        "3p-weekly": "tp_wk",
+    }
+    found = 0
+    for g in groups:
+        for b in g.get("buckets") or []:
+            key = mapping.get(b.get("id", ""))
+            if not key:
+                continue
+            rf = b.get("remaining_fraction")
+            if rf is None:
+                continue
+            rem = max(0.0, min(100.0, float(rf) * 100.0))
+            out[key] = {
+                "rem": round(rem, 1),
+                "reset_at": str(b.get("reset_time") or ""),
+            }
+            found += 1
+    if found > 0:
+        out["ok"] = True
+    else:
+        out["error"] = "no buckets"
+    return out
+
+
+def fetch_deepseek(api_key: str) -> dict:
+    if not api_key:
+        return {"ok": False, "error": "no api key"}
+    status, data = _http_json(
+        "GET",
+        "https://api.deepseek.com/user/balance",
+        headers={"Authorization": f"Bearer {api_key}", "User-Agent": "llu-mobile/1.0"},
+    )
+    if status != 200 or not isinstance(data, dict):
+        return {"ok": False, "error": f"http {status}"}
+    infos = data.get("balance_infos") or []
+    pick = next((i for i in infos if i.get("currency") == "USD"), None) or (infos[0] if infos else None)
+    if not pick:
+        return {"ok": False, "error": "no balance"}
+    total = float(pick.get("total_balance") or 0.0)
+    l1, l7 = _query_local_opencode_spend(OPENCODE_DB)
+    m1, m7 = _query_mac_opencode_spend()
+    t1, t7 = l1 + m1, l7 + m7
+    return {
+        "ok": True,
+        "balance": f"${total:.2f}",
+        "spend_24h": f"${t1:.2f}",
+        "spend_7d": f"${t7:.2f}",
+        "error": "",
+    }
+
+
+def main() -> int:
+    secrets = _load_env_file(SECRETS_ENV)
+    feed = _load_env_file(FEED_ENV)
+    url = feed.get("LLU_FEED_URL") or os.environ.get("LLU_FEED_URL", "")
+    write_tok = feed.get("LLU_FEED_WRITE_TOKEN") or os.environ.get("LLU_FEED_WRITE_TOKEN", "")
+    ds_key = secrets.get("DEEPSEEK_API_KEY") or os.environ.get("DEEPSEEK_API_KEY", "")
+    if not url or not write_tok:
+        raise SystemExit("Missing LLU_FEED_URL / LLU_FEED_WRITE_TOKEN")
+
+    now = time.time()
+    prev: dict = {}
+    if LAST_GOOD_PATH.is_file():
+        try:
+            prev = json.loads(LAST_GOOD_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            prev = {}
+
+    agy = fetch_agy()
+    if agy.get("ok"):
+        agy["ok_epoch"] = int(now)
+    elif prev.get("agy", {}).get("ok") and now - float(prev["agy"].get("ok_epoch") or 0) < STICKY_TTL_S:
+        agy = prev["agy"]
+
+    ds = fetch_deepseek(ds_key)
+    if ds.get("ok"):
+        ds["ok_epoch"] = int(now)
+    elif prev.get("deepseek", {}).get("ok") and now - float(prev["deepseek"].get("ok_epoch") or 0) < STICKY_TTL_S:
+        ds = prev["deepseek"]
+
+    rog_stats = _read_rog_host_stats(now)
+    edge_hosts = _fetch_edge_hosts(url, write_tok)
+    prev_hosts = prev.get("hosts") if isinstance(prev.get("hosts"), dict) else {}
+    hosts: dict[str, dict] = {"rog": rog_stats}
+    for name in ("mac", "corp"):
+        rec = edge_hosts.get(name)
+        if isinstance(rec, dict) and "cpu" in rec and "ram" in rec:
+            entry = {
+                "cpu": int(rec["cpu"]),
+                "ram": int(rec["ram"]),
+                "ts": int(rec.get("rx_epoch") or rec.get("ts") or 0),
+            }
+            if isinstance(rec.get("agents"), (int, float)):
+                entry["agents"] = max(0, int(rec["agents"]))
+            hosts[name] = entry
+        elif isinstance(prev_hosts.get(name), dict):
+            hosts[name] = prev_hosts[name]
+
+    sota = _read_sota_status(now)
+
+    snap = {
+        "fetched_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "fetched_epoch": int(now),
+        "source": "rog",
+        "agy": agy,
+        "deepseek": ds,
+        "hosts": hosts,
+        "sota": sota,
+    }
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    if agy.get("ok") or ds.get("ok"):
+        _atomic_write_json(LAST_GOOD_PATH, snap)
+
+    body = json.dumps(snap, separators=(",", ":")).encode("utf-8")
+    status, _ = _http_json(
+        "PUT",
+        url,
+        headers={
+            "Authorization": f"Bearer {write_tok}",
+            "Content-Type": "application/json",
+            "User-Agent": "llu-mobile-push/1.0",
+        },
+        body=body,
+        timeout=10,
+    )
+    if status != 200:
+        raise SystemExit(f"push failed: HTTP {status}")
+    print(
+        f"pushed ok: agy={agy.get('ok')} ds={ds.get('ok')} bal={ds.get('balance', '?')} "
+        f"rog={rog_stats['cpu']}/{rog_stats['ram']} ag={rog_stats.get('agents', 0)} sota={sota['active']}({sota['active_ok']})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

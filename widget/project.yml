@@ -23,6 +23,7 @@ targets:
     dependencies:
       - target: LLUWidgetExtension
         embed: true
+      - sdk: libsqlite3.tbd
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ru.romanovgleb.llu
