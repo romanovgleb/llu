@@ -64,10 +64,10 @@ enum SotaClashClient {
         }
     }
 
-    static func switchTo(tag: String, completion: @escaping (Bool, String?) -> Void) {
+    static func switchTo(tag: String, completion: @escaping (Bool, String?, String?, String?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             guard let url = URL(string: "\(baseURL)/proxies/proxy") else {
-                DispatchQueue.main.async { completion(false, "bad URL") }
+                DispatchQueue.main.async { completion(false, "bad URL", nil, nil) }
                 return
             }
             var req = URLRequest(url: url)
@@ -93,8 +93,9 @@ enum SotaClashClient {
             task.resume()
             _ = sem.wait(timeout: .now() + 3.5)
 
+            var finalActive: String? = nil
+            var finalResolved: String? = nil
             if ok {
-                // Drop existing proxy connections so browsers pick up the new exit right away
                 if let connURL = URL(string: "\(baseURL)/connections") {
                     var delReq = URLRequest(url: connURL)
                     delReq.httpMethod = "DELETE"
@@ -102,15 +103,17 @@ enum SotaClashClient {
                     URLSession.shared.dataTask(with: delReq).resume()
                 }
                 let newState = fetchState()
+                finalActive = newState?.active ?? tag
+                finalResolved = newState?.resolved ?? finalActive
                 LLUPump.updateMacSotaInSnapshot(
-                    active: newState?.active ?? tag,
-                    resolved: newState?.resolved
+                    active: finalActive ?? tag,
+                    resolved: finalResolved
                 )
                 WidgetCenter.shared.reloadAllTimelines()
             }
 
             DispatchQueue.main.async {
-                completion(ok, errMsg)
+                completion(ok, errMsg, finalActive, finalResolved)
             }
         }
     }
@@ -170,6 +173,7 @@ final class SotaPickerModel: ObservableObject {
     @Published var isSwitching: Bool = false
 
     var onDismiss: (() -> Void)?
+    var onCountryChanged: ((String?, String?) -> Void)?
 
     var filteredItems: [SotaCountryItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -272,11 +276,13 @@ final class SotaPickerModel: ObservableObject {
         guard !isSwitching else { return }
         isSwitching = true
         statusMessage = nil
-        SotaClashClient.switchTo(tag: tag) { [weak self] ok, err in
+        SotaClashClient.switchTo(tag: tag) { [weak self] ok, err, active, resolved in
             guard let self else { return }
             self.isSwitching = false
             if ok {
-                self.activeTag = tag
+                self.activeTag = active ?? tag
+                self.resolvedTag = resolved ?? self.activeTag
+                self.onCountryChanged?(self.activeTag, self.resolvedTag)
                 self.onDismiss?()
             } else {
                 self.statusMessage = err ?? "Ошибка переключения"
@@ -515,13 +521,25 @@ private final class KeyablePanel: NSPanel {
 final class SotaPickerController: NSObject, NSWindowDelegate {
     static let shared = SotaPickerController()
 
+    var onCountryChanged: ((String?, String?) -> Void)?
+
     private var panel: KeyablePanel?
     private var model: SotaPickerModel?
     private var keyMonitor: Any?
 
-    func show() {
+    func toggle(below anchorRect: NSRect? = nil) {
         DispatchQueue.main.async {
-            self.openPanelNearCursor()
+            if self.panel != nil {
+                self.close()
+            } else {
+                self.openPanel(below: anchorRect)
+            }
+        }
+    }
+
+    func show(below anchorRect: NSRect? = nil) {
+        DispatchQueue.main.async {
+            self.openPanel(below: anchorRect)
         }
     }
 
@@ -531,19 +549,22 @@ final class SotaPickerController: NSObject, NSWindowDelegate {
             keyMonitor = nil
         }
         panel?.orderOut(nil)
-        // Release SwiftUI view hierarchy so background footprint stays minimal (~9 MB)
+        // Release SwiftUI view hierarchy so background footprint stays minimal (~10 MB)
         panel?.contentViewController = nil
         panel = nil
         model = nil
     }
 
-    private func openPanelNearCursor() {
+    private func openPanel(below anchorRect: NSRect?) {
         if panel != nil {
             close()
         }
 
         let m = SotaPickerModel()
         m.onDismiss = { [weak self] in self?.close() }
+        m.onCountryChanged = { [weak self] active, resolved in
+            self?.onCountryChanged?(active, resolved)
+        }
         m.reload()
         self.model = m
 
@@ -563,16 +584,23 @@ final class SotaPickerController: NSObject, NSWindowDelegate {
         p.delegate = self
         p.contentViewController = NSHostingController(rootView: SotaPickerView(model: m))
 
-        // Place near cursor (right next to the clicked desktop widget), clamped to visible screen
+        let w: CGFloat = 268
+        let h: CGFloat = 348
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
         let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let w: CGFloat = 268
-        let h: CGFloat = 348
-        var x = mouse.x - w / 2
-        var y = mouse.y - h / 2
-        x = max(vf.minX + 12, min(vf.maxX - w - 12, x))
-        y = max(vf.minY + 12, min(vf.maxY - h - 12, y))
+        var x: CGFloat
+        var y: CGFloat
+        if let anchor = anchorRect, anchor.width > 0 {
+            // Drop down neatly centered beneath the menu bar item
+            x = anchor.midX - w / 2
+            y = anchor.minY - h - 6
+        } else {
+            x = mouse.x - w / 2
+            y = mouse.y - h / 2
+        }
+        x = max(vf.minX + 10, min(vf.maxX - w - 10, x))
+        y = max(vf.minY + 10, min(vf.maxY - h - 10, y))
         p.setFrameOrigin(NSPoint(x: x, y: y))
 
         self.panel = p

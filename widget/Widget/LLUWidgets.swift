@@ -270,7 +270,7 @@ struct LLUSmallView: View {
             Spacer(minLength: 4)
 
             // Section 4: Sota ROG active pill + ping-sorted AGY-fit nodes
-            SotaFooterRow(sota: snapshot.sota, macActive: snapshot.macSotaActive, macResolved: snapshot.macSotaResolved)
+            SotaFooterRow(sota: snapshot.sota)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -507,38 +507,14 @@ private struct HostMetricRow: View {
 
 private struct SotaFooterRow: View {
     let sota: SotaStatus?
-    let macActive: String?
-    let macResolved: String?
-
-    private var pillLabel: String {
-        if let m = macActive, !m.isEmpty {
-            if m == "direct" { return "MAC OFF" }
-            if m == "AUTO", let r = macResolved, !r.isEmpty, r != "AUTO" {
-                return "MAC \(r)"
-            }
-            return "MAC \(m)"
-        }
-        let active = sota?.active ?? "?"
-        let isBad = (sota?.activeOk == false)
-        return "ROG \(active)\(isBad ? "!" : "")"
-    }
-
-    private var pillCodeForHighlight: String {
-        if let m = macActive, !m.isEmpty {
-            if m == "AUTO", let r = macResolved, !r.isEmpty { return r }
-            return m
-        }
-        return sota?.active ?? ""
-    }
 
     var body: some View {
-        let isOff = (macActive == "direct")
-        let isBad = isOff || (macActive == nil && sota?.activeOk == false)
-        let highlightCode = pillCodeForHighlight
+        let active = sota?.active ?? "?"
+        let isBad = (sota?.activeOk == false)
         let nodes = (sota?.agyNodes ?? []).prefix(4)
 
         HStack(spacing: 4) {
-            Text(pillLabel)
+            Text("ROG \(active)\(isBad ? "!" : "")")
                 .font(.system(size: 7.5, weight: isBad ? .bold : .semibold))
                 .foregroundColor(isBad ? Color(nsColor: .windowBackgroundColor) : Color.primary.opacity(0.90))
                 .padding(.horizontal, 4.5)
@@ -557,7 +533,7 @@ private struct SotaFooterRow: View {
 
             HStack(spacing: 4) {
                 ForEach(Array(nodes)) { node in
-                    let isCur = (!isBad && node.code == highlightCode)
+                    let isCur = (!isBad && node.code == active)
                     Text(node.code)
                         .font(.system(size: 7.5, weight: isCur ? .semibold : .medium))
                         .foregroundColor(Color.primary.opacity(isCur ? 0.66 : 0.34))
