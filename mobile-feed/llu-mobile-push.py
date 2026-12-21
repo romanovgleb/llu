@@ -23,6 +23,9 @@ SOTA_AGY_CACHE_PATH = CACHE_DIR / "sota_agy_nodes.json"
 SOTA_LIVE_CHECK_CACHE = CACHE_DIR / "sota_live_check.json"
 SOTA_CHOSEN_PATH = Path.home() / ".agents" / "skills" / "network-setup" / "sota-proxy" / "runtime" / "chosen.json"
 LASTGASP_PATH = Path("/var/lib/rog-remote/lastgasp.json")
+BLANC_TUN_COUNTRIES = Path("/etc/blanc-tun/countries.json")
+ROG_CLASH_API = "http://127.0.0.1:9090"
+ANTIGRAVITY_OAUTH_GLOB = ".t3/userdata/providers/antigravity/*/antigravity-acp/antigravity-oauth-token"
 T3_STATE_DB = Path.home() / ".t3" / "userdata" / "statev2.sqlite"
 T3_ACTIVE_STATUSES = ("queued", "preparing", "starting", "running")
 OPENCODE_DB = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
@@ -191,8 +194,20 @@ def _fetch_edge_hosts(feed_url: str, write_tok: str) -> dict:
     return {}
 
 
+def _load_antigravity_access_token() -> str:
+    for p in sorted(Path.home().glob(ANTIGRAVITY_OAUTH_GLOB)):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            tok = ((d.get("token") or {}) if isinstance(d, dict) else {}).get("access_token")
+            if isinstance(tok, str) and tok.strip():
+                return tok.strip()
+        except Exception:
+            continue
+    return ""
+
+
 def _quick_live_sota_check(server: str, now: float) -> dict | None:
-    """Lightweight single-node Google GL check on :12081 when active node changes."""
+    """Lightweight single-node Antigravity eligibility check on :12081 when active node changes."""
     if SOTA_LIVE_CHECK_CACHE.is_file():
         try:
             c = json.loads(SOTA_LIVE_CHECK_CACHE.read_text(encoding="utf-8"))
@@ -204,6 +219,31 @@ def _quick_live_sota_check(server: str, now: float) -> dict | None:
         op = urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": "http://127.0.0.1:12081", "https": "http://127.0.0.1:12081"})
         )
+        # Prefer real Antigravity fetchConfig check (avoids YouTube GL=RU false negatives on Sota AT)
+        tok = _load_antigravity_access_token()
+        if tok:
+            req_ag = urllib.request.Request(
+                "https://aicode.googleapis.com/v1alpha:fetchConfig",
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "User-Agent": "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64)",
+                },
+            )
+            t0 = time.monotonic()
+            try:
+                with op.open(req_ag, timeout=6) as r:
+                    ms = int((time.monotonic() - t0) * 1000)
+                    if r.status == 200:
+                        res = {"server": server, "gl": "OK", "ok": True, "ms": ms, "ts": int(now)}
+                        _atomic_write_json(SOTA_LIVE_CHECK_CACHE, res)
+                        return res
+            except urllib.error.HTTPError as e:
+                if e.code == 403:
+                    res = {"server": server, "gl": "RU", "ok": False, "ms": None, "ts": int(now)}
+                    _atomic_write_json(SOTA_LIVE_CHECK_CACHE, res)
+                    return res
+                # 401 (expired token) falls through to YouTube GL fallback
+
         req = urllib.request.Request(
             "https://www.youtube.com/",
             headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
@@ -224,17 +264,45 @@ def _quick_live_sota_check(server: str, now: float) -> dict | None:
         return None
 
 
+def _read_rog_clash_active() -> tuple[str, str, str]:
+    """Read live active exit from ROG sing-box TUN Clash API (:9090). Returns (code, provider, key)."""
+    try:
+        with urllib.request.urlopen(f"{ROG_CLASH_API}/proxies/proxy", timeout=1.5) as r:
+            st = json.loads(r.read().decode("utf-8"))
+        now_tag = str(st.get("now") or "").strip()
+        if not now_tag:
+            return "", "", ""
+        if now_tag == "direct":
+            return "OFF", "off", "direct"
+        if now_tag == "AUTO":
+            try:
+                with urllib.request.urlopen(f"{ROG_CLASH_API}/proxies/AUTO", timeout=1.5) as r2:
+                    now_tag = str(json.loads(r2.read().decode("utf-8")).get("now") or now_tag)
+            except Exception:
+                pass
+        if now_tag.startswith("SOTA-"):
+            code = now_tag[5:].upper()
+            return code, "sota", f"sota:{code}"
+        if now_tag.startswith("BLANC-"):
+            code = now_tag[6:].upper()
+            return code, "blanc", f"blanc:{code}"
+        return now_tag.upper(), "blanc", f"blanc:{now_tag.upper()}"
+    except Exception:
+        return "", "", ""
+
+
 def _read_sota_status(now: float) -> dict:
-    """Zero-cost read of ROG active Sota node + cached ping-sorted AGY-eligible nodes."""
-    active_code = ""
-    active_server = ""
-    if SOTA_CHOSEN_PATH.is_file():
+    """Zero-cost read of ROG active VPN node + cached AGY-eligible nodes (when same provider)."""
+    active_code, active_provider, active_server = _read_rog_clash_active()
+
+    if not active_code and SOTA_CHOSEN_PATH.is_file():
         try:
             c = json.loads(SOTA_CHOSEN_PATH.read_text(encoding="utf-8"))
             active_code = str(c.get("shortname") or "").upper()
+            active_provider = "sota"
         except Exception:
             pass
-    if LASTGASP_PATH.is_file():
+    if not active_server and LASTGASP_PATH.is_file():
         try:
             lg = json.loads(LASTGASP_PATH.read_text(encoding="utf-8"))
             node = str(lg.get("node") or "")
@@ -249,22 +317,28 @@ def _read_sota_status(now: float) -> dict:
         except Exception:
             cached = {}
 
-    act_cached = cached.get("active") if isinstance(cached.get("active"), dict) else {}
-    agy_nodes = cached.get("agy_nodes") if isinstance(cached.get("agy_nodes"), list) else []
-    probed_epoch = int(cached.get("probed_epoch") or 0)
+    cached_provider = str(cached.get("provider") or "sota").lower()
+    same_provider = (not active_provider) or (cached_provider == active_provider)
+    act_cached = (cached.get("active") if isinstance(cached.get("active"), dict) else {}) if same_provider else {}
+    agy_nodes = (cached.get("agy_nodes") if isinstance(cached.get("agy_nodes"), list) else []) if same_provider else []
+    probed_epoch = int(cached.get("probed_epoch") or 0) if same_provider else 0
 
     active_ok = act_cached.get("ok")
     active_ms = act_cached.get("ms")
     active_gl = act_cached.get("gl")
 
-    # If active server changed since last 3h probe, verify live node with 1 tiny zero-auth check.
+    # Verify live active node (1 tiny cached check every 10m; avoids stale cache/lastgasp mismatch)
     cached_srv = str(act_cached.get("server") or "")
-    if active_server and active_server != cached_srv:
+    if active_code == "OFF":
+        active_ok = False
+        active_gl = "OFF"
+        active_ms = None
+    elif active_server and (active_server != cached_srv or active_ok is None):
         q = _quick_live_sota_check(active_server, now)
         if q is not None:
             active_ok = q.get("ok")
             active_gl = q.get("gl")
-            active_ms = None
+            active_ms = q.get("ms")
 
     if not active_code and active_gl:
         active_code = str(active_gl)
