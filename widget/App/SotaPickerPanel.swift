@@ -90,7 +90,7 @@ enum SotaClashClient {
         if let data = try? Data(contentsOf: URL(fileURLWithPath: countriesPath)),
            let items = try? JSONDecoder().decode([SotaCountryItem].self, from: data) {
             if availSet.isEmpty { return items }
-            let filtered = items.filter { availSet.contains($0.tag) }
+            let filtered = items.filter { availSet.contains($0.tag) || $0.proto == "on-demand" }
             if !filtered.isEmpty { return filtered }
         }
         return availableTags.map { tag in
@@ -125,7 +125,7 @@ enum SotaClashClient {
             if let tag, !tag.isEmpty, tag != "direct" {
                 cliArgs.append(tag)
             }
-            let (ok, msg) = runTunCLI(cliArgs)
+            let (ok, msg) = runTunCLI(cliArgs, timeout: 25.0)
             var finalActive: String? = nil
             var finalResolved: String? = nil
             if ok {
@@ -146,6 +146,27 @@ enum SotaClashClient {
 
     static func switchTo(tag: String, completion: @escaping (Bool, String?, String?, String?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
+            // If tag is an on-demand Sota country not currently loaded in Clash, delegate to CLI (1 polite connect)
+            if let cur = fetchState(), !cur.all.contains(tag) {
+                let (cliOk, msg) = runTunCLI(["switch", tag], timeout: 25.0)
+                var finalActive: String? = nil
+                var finalResolved: String? = nil
+                if cliOk {
+                    let newState = fetchState()
+                    finalActive = newState?.active ?? tag
+                    finalResolved = newState?.resolved ?? finalActive
+                    LLUPump.updateMacSotaInSnapshot(
+                        active: finalActive ?? tag,
+                        resolved: finalResolved
+                    )
+                    WidgetCenter.shared.reloadAllTimelines()
+                }
+                DispatchQueue.main.async {
+                    completion(cliOk, cliOk ? nil : (msg.isEmpty ? "Не удалось переключить страну" : msg), finalActive, finalResolved)
+                }
+                return
+            }
+
             guard let url = URL(string: "\(baseURL)/proxies/proxy") else {
                 DispatchQueue.main.async { completion(false, "bad URL", nil, nil) }
                 return
