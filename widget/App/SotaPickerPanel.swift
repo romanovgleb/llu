@@ -13,6 +13,7 @@ struct SotaCountryItem: Identifiable, Codable, Equatable {
     let name: String
     let en_name: String
     let proto: String?
+    let provider: String?
 
     var displayCode: String {
         tag == "direct" ? "OFF" : code
@@ -22,6 +23,46 @@ struct SotaCountryItem: Identifiable, Codable, Equatable {
 enum SotaClashClient {
     static let baseURL = "http://127.0.0.1:9090"
     static let countriesPath = "/usr/local/etc/sota-tun/countries.json"
+    static let manualOffSystemPath = "/usr/local/etc/sota-tun/manual_off"
+    static var manualOffUserPath: String {
+        (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/sota-heal/manual_off")
+    }
+    static var tunCliPath: String {
+        (NSHomeDirectory() as NSString).appendingPathComponent(".agents/skills/network-setup/scripts/sota-mac-tun.py")
+    }
+
+    static func isManualOff() -> Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: manualOffSystemPath) || fm.fileExists(atPath: manualOffUserPath)
+    }
+
+    static func runTunCLI(_ args: [String], timeout: TimeInterval = 12.0) -> (Bool, String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.arguments = [tunCliPath] + args
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+        } catch {
+            return (false, error.localizedDescription)
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            return (false, "timeout")
+        }
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let msg = (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let out = (String(data: outData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (proc.terminationStatus == 0, msg.isEmpty ? out : msg)
+    }
 
     struct ProxyState {
         let active: String
@@ -57,10 +98,49 @@ enum SotaClashClient {
                 tag: tag,
                 code: tag == "direct" ? "OFF" : tag,
                 flag: tag == "AUTO" ? "⚡" : (tag == "direct" ? "○" : ""),
-                name: tag == "direct" ? "Выкл (Direct)" : tag,
+                name: tag == "direct" ? "Выкл (реальный OFF)" : tag,
                 en_name: tag,
-                proto: nil
+                proto: nil,
+                provider: nil
             )
+        }
+    }
+
+    static func realOff(completion: @escaping (Bool, String?) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (ok, msg) = runTunCLI(["off"])
+            if ok {
+                LLUPump.updateMacSotaInSnapshot(active: "direct", resolved: "direct")
+                WidgetCenter.shared.reloadAllTimelines()
+            }
+            DispatchQueue.main.async {
+                completion(ok, ok ? nil : (msg.isEmpty ? "Не удалось остановить демон" : msg))
+            }
+        }
+    }
+
+    static func realOn(tag: String?, completion: @escaping (Bool, String?, String?, String?) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            var cliArgs = ["on"]
+            if let tag, !tag.isEmpty, tag != "direct" {
+                cliArgs.append(tag)
+            }
+            let (ok, msg) = runTunCLI(cliArgs)
+            var finalActive: String? = nil
+            var finalResolved: String? = nil
+            if ok {
+                let newState = fetchState()
+                finalActive = newState?.active ?? tag ?? "AUTO"
+                finalResolved = newState?.resolved ?? finalActive
+                LLUPump.updateMacSotaInSnapshot(
+                    active: finalActive ?? "AUTO",
+                    resolved: finalResolved
+                )
+                WidgetCenter.shared.reloadAllTimelines()
+            }
+            DispatchQueue.main.async {
+                completion(ok, ok ? nil : (msg.isEmpty ? "Не удалось запустить демон" : msg), finalActive, finalResolved)
+            }
         }
     }
 
@@ -170,7 +250,15 @@ final class SotaPickerModel: ObservableObject {
     @Published var selectedIndex: Int = 0
     @Published var statusMessage: String? = nil
     @Published var isOffline: Bool = false
+    @Published var isManualOff: Bool = false
     @Published var isSwitching: Bool = false
+
+    var providerLabel: String {
+        if let p = items.first(where: { $0.provider != nil && $0.tag != "direct" })?.provider?.uppercased() {
+            return p
+        }
+        return "VPN"
+    }
 
     var onDismiss: (() -> Void)?
     var onCountryChanged: ((String?, String?) -> Void)?
@@ -209,21 +297,26 @@ final class SotaPickerModel: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let state = SotaClashClient.fetchState()
+            let manualOff = SotaClashClient.isManualOff()
             let countries = SotaClashClient.loadCountries(availableTags: state?.all ?? [])
             DispatchQueue.main.async {
                 guard let self else { return }
                 if let state {
                     self.isOffline = false
+                    self.isManualOff = false
                     self.activeTag = state.active
                     self.resolvedTag = state.resolved
                     self.items = countries
-                    self.probeTopPings()
+                    if self.providerLabel != "SOTA" {
+                        self.probeTopPings()
+                    }
                 } else {
                     self.isOffline = true
-                    self.activeTag = ""
-                    self.resolvedTag = ""
+                    self.isManualOff = manualOff
+                    self.activeTag = manualOff ? "direct" : ""
+                    self.resolvedTag = manualOff ? "direct" : ""
                     self.items = countries
-                    self.statusMessage = "sota-tun не отвечает (:9090)"
+                    self.statusMessage = manualOff ? "Демон остановлен (utun98 снят)" : "vpn-tun не отвечает (:9090)"
                 }
             }
         }
@@ -265,8 +358,9 @@ final class SotaPickerModel: ObservableObject {
     }
 
     func toggleOnOff() {
-        if activeTag == "direct" {
-            pickTag("FI")
+        if isOffline || isManualOff || activeTag == "direct" {
+            let preferred = items.contains(where: { $0.tag == "AUTO" }) ? "AUTO" : (items.first(where: { $0.tag != "direct" })?.tag ?? "AUTO")
+            pickTag(preferred)
         } else {
             pickTag("direct")
         }
@@ -276,6 +370,45 @@ final class SotaPickerModel: ObservableObject {
         guard !isSwitching else { return }
         isSwitching = true
         statusMessage = nil
+
+        // Real OFF: bootout daemon and remove utun98 completely
+        if tag == "direct" {
+            SotaClashClient.realOff { [weak self] ok, err in
+                guard let self else { return }
+                self.isSwitching = false
+                if ok {
+                    self.isOffline = true
+                    self.isManualOff = true
+                    self.activeTag = "direct"
+                    self.resolvedTag = "direct"
+                    self.onCountryChanged?("direct", "direct")
+                    self.onDismiss?()
+                } else {
+                    self.statusMessage = err ?? "Ошибка выключения"
+                }
+            }
+            return
+        }
+
+        // Real ON if daemon is currently stopped
+        if isOffline || isManualOff {
+            SotaClashClient.realOn(tag: tag) { [weak self] ok, err, active, resolved in
+                guard let self else { return }
+                self.isSwitching = false
+                if ok {
+                    self.isOffline = false
+                    self.isManualOff = false
+                    self.activeTag = active ?? tag
+                    self.resolvedTag = resolved ?? self.activeTag
+                    self.onCountryChanged?(self.activeTag, self.resolvedTag)
+                    self.onDismiss?()
+                } else {
+                    self.statusMessage = err ?? "Ошибка запуска"
+                }
+            }
+            return
+        }
+
         SotaClashClient.switchTo(tag: tag) { [weak self] ok, err, active, resolved in
             guard let self else { return }
             self.isSwitching = false
@@ -298,8 +431,8 @@ private struct SotaPickerView: View {
     @FocusState private var searchFocused: Bool
 
     private var activeBadgeText: String {
+        if model.isManualOff || model.activeTag == "direct" { return "OFF" }
         if model.isOffline { return "DOWN" }
-        if model.activeTag == "direct" { return "OFF" }
         if model.activeTag == "AUTO" && !model.resolvedTag.isEmpty && model.resolvedTag != "AUTO" {
             return "AUTO -> \(model.resolvedTag)"
         }
@@ -310,7 +443,7 @@ private struct SotaPickerView: View {
         VStack(spacing: 0) {
             // Header
             HStack(spacing: 6) {
-                Text("SOTA")
+                Text(model.providerLabel)
                     .font(.system(size: 10, weight: .bold))
                     .foregroundColor(Color.primary.opacity(0.45))
 
@@ -341,7 +474,7 @@ private struct SotaPickerView: View {
                 Button {
                     model.toggleOnOff()
                 } label: {
-                    Text(model.activeTag == "direct" ? "ON" : "OFF")
+                    Text((model.isOffline || model.isManualOff || model.activeTag == "direct") ? "ON" : "OFF")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundColor(Color.primary.opacity(0.75))
                         .padding(.horizontal, 6)

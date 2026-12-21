@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Probe Sota v2 gates for Antigravity (Google AI) eligibility and ping, cached for LLU."""
+"""Probe VPN exits for Antigravity (Google AI) eligibility and ping, cached for LLU.
+
+Default provider is Blanc (open VLESS subscription, zero Sota API calls).
+If --provider sota is explicitly requested, runs strictly sequentially over a
+small curated list (max 3 gates) using official libninelives/rate-limited sota_v2,
+never parallel bursts or simultaneous multi-country tunnels.
+"""
 from __future__ import annotations
 
-import concurrent.futures
+import argparse
 import json
 import os
 import re
@@ -15,14 +21,15 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+NET_SCRIPTS = Path.home() / ".agents" / "skills" / "network-setup" / "scripts"
 SOTA_SCRIPTS = Path.home() / ".agents" / "skills" / "network-setup" / "sota-proxy" / "scripts"
-SOTA_RUNTIME = Path.home() / ".agents" / "skills" / "network-setup" / "sota-proxy" / "runtime"
-LASTGASP_PATH = Path("/var/lib/rog-remote/lastgasp.json")
 CACHE_PATH = Path.home() / ".cache" / "llu-mobile" / "sota_agy_nodes.json"
 SINGBOX_BIN = shutil.which("sing-box") or "/usr/local/bin/sing-box"
 LIVE_PROXY = "http://127.0.0.1:12081"
+CLASH_API = "http://127.0.0.1:9090"
 
-EXCLUDED_GATES = frozenset({"RU", "BRRUSE", "BRRULV", "BST"})
+CURATED_SOTA_GATES = ("FI", "AT", "UK")
+DEFAULT_BLANC_GATES = ("SK", "UK", "IE", "IT", "PT", "GR", "US", "US-MIA", "US-HOU", "CA")
 BLOCKED_GOOGLE_GL = frozenset({"RU", "BY", "CN", "HK", "MO", "IR", "KP", "SY", "CU"})
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 
@@ -34,14 +41,13 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
-def _probe_via_http_proxy(proxy_url: str, timeout: float = 4.5) -> dict:
+def _probe_via_http_proxy(proxy_url: str, timeout: float = 5.0) -> dict:
     """Zero-auth Google GeoIP + CloudCode RTT probe through an HTTP proxy."""
     op = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
 
     ccpa_ms: int | None = None
     ccpa_code = 0
     try:
-        # 2 calls: 1st warms TCP/TLS through proxy, 2nd measures steady CloudCode RTT.
         times: list[int] = []
         for _ in range(2):
             t0 = time.monotonic()
@@ -75,189 +81,118 @@ def _probe_via_http_proxy(proxy_url: str, timeout: float = 4.5) -> dict:
     except Exception:
         pass
 
-    if not gl:
-        try:
-            req_g = urllib.request.Request(
-                "https://www.google.com/",
-                headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
-            )
-            with op.open(req_g, timeout=timeout) as r:
-                body = r.read(20000).decode("utf-8", "replace")
-                m = re.search(r'<html[^>]+lang="([a-zA-Z]{2})(?:[-_]([a-zA-Z]{2}))?"', body)
-                if m:
-                    lang = (m.group(2) or m.group(1)).upper()
-                    if lang == "RU":
-                        gl = "RU"
-        except Exception:
-            pass
-
     eligible = (ccpa_code in (200, 401, 403)) and bool(gl) and (gl not in BLOCKED_GOOGLE_GL)
     return {"ok": eligible, "ms": ccpa_ms, "gl": gl, "code": ccpa_code, "err": ""}
 
 
 def _read_active_meta() -> tuple[str, str]:
-    code = ""
-    server = ""
-    chosen_p = SOTA_RUNTIME / "chosen.json"
-    if chosen_p.is_file():
-        try:
-            c = json.loads(chosen_p.read_text(encoding="utf-8"))
-            code = str(c.get("shortname") or "").upper()
-        except Exception:
-            pass
-    if LASTGASP_PATH.is_file():
-        try:
-            lg = json.loads(LASTGASP_PATH.read_text(encoding="utf-8"))
-            node = str(lg.get("node") or "")
-            server = node.split(":")[0] if node else ""
-        except Exception:
-            pass
-    return code, server
+    try:
+        st = json.loads(urllib.request.urlopen(f"{CLASH_API}/proxies/proxy", timeout=1.5).read())
+        now = str(st.get("now") or "")
+        if now == "AUTO":
+            ast = json.loads(urllib.request.urlopen(f"{CLASH_API}/proxies/AUTO", timeout=1.5).read())
+            now = str(ast.get("now") or now)
+        return now.upper(), "blanc-tun"
+    except Exception:
+        return "", ""
 
 
-def run_probe() -> dict:
+def _probe_outbounds_sequential(items: list[tuple[str, dict]]) -> list[dict]:
+    """Probe each outbound strictly one at a time (zero parallel multi-country bursts)."""
+    results: list[dict] = []
+    port = 18421
+    for code, ob in items:
+        ob_copy = dict(ob)
+        ob_copy["tag"] = "out-probe"
+        sb_cfg = {
+            "log": {"level": "error"},
+            "inbounds": [{"type": "http", "tag": "in-probe", "listen": "127.0.0.1", "listen_port": port}],
+            "outbounds": [ob_copy, {"type": "direct", "tag": "direct"}],
+            "route": {"rules": [{"inbound": ["in-probe"], "outbound": "out-probe"}], "final": "direct"},
+        }
+        td = tempfile.mkdtemp(prefix="vpn-agy-probe-")
+        cfg_path = Path(td) / "sb.json"
+        cfg_path.write_text(json.dumps(sb_cfg), encoding="utf-8")
+        proc = subprocess.Popen([SINGBOX_BIN, "run", "-c", str(cfg_path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            time.sleep(0.6)
+            if proc.poll() is not None:
+                results.append({"code": code, "ok": False, "ms": None, "gl": None, "server": str(ob.get("server") or "")})
+                continue
+            r = _probe_via_http_proxy(f"http://127.0.0.1:{port}", timeout=5.0)
+            results.append({
+                "code": code,
+                "ok": bool(r["ok"]),
+                "ms": r["ms"],
+                "gl": r["gl"],
+                "server": str(ob.get("server") or ""),
+            })
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=2)
+            shutil.rmtree(td, ignore_errors=True)
+    return results
+
+
+def _collect_blanc_items(codes: tuple[str, ...]) -> list[tuple[str, dict]]:
+    sys.path.insert(0, str(NET_SCRIPTS))
+    import blanc_common  # type: ignore
+
+    obs, metas = blanc_common.build_blanc_outbounds(fetch=False)
+    by_tag = {m["tag"]: ob for m, ob in zip(metas, obs)}
+    wanted = [c.upper() for c in codes if c.upper() in by_tag]
+    if not wanted:
+        wanted = [m["tag"] for m in metas[:10]]
+    return [(tag, by_tag[tag]) for tag in wanted]
+
+
+def _collect_sota_items_polite(codes: tuple[str, ...]) -> list[tuple[str, dict]]:
+    """Strictly sequential, capped at 3 gates, using auto backend (libninelives first)."""
     sys.path.insert(0, str(SOTA_SCRIPTS))
     import refresh  # type: ignore
     import sota_v2  # type: ignore
 
-    now = int(time.time())
     key = sota_v2._read_secret("sota_access_key", "SOTA_ACCESS_KEY")
     hwid = sota_v2._read_secret("sota_hwid", "SOTA_HWID")
+    locs = sota_v2.list_locations(key, hwid, backend="auto")
+    by_short = {str(g.get("shortname") or "").upper(): int(g["id"]) for g in locs if g.get("id") is not None}
 
-    # 1. Probe live local sota-proxy (:12081) first.
+    items: list[tuple[str, dict]] = []
+    for code in [c.upper() for c in codes][:3]:
+        gid = by_short.get(code)
+        if gid is None:
+            continue
+        payload = sota_v2.fetch_connect(key, hwid, gid, backend="auto")
+        outs = (payload.get("configuration") or {}).get("outbounds") or []
+        vless = [o for o in outs if o.get("type") == "vless"]
+        cands = vless or [o for o in outs if o.get("type") in ("hysteria2", "trojan")]
+        if cands:
+            items.append((code, refresh._clean_outbound(dict(cands[0]))))
+    return items
+
+
+def run_probe(*, provider: str = "blanc", codes: tuple[str, ...] | None = None) -> dict:
+    now = int(time.time())
     active_code, active_server = _read_active_meta()
     live_res = _probe_via_http_proxy(LIVE_PROXY, timeout=5.0)
     if not active_code and live_res.get("gl"):
         active_code = str(live_res["gl"])
 
-    # 2. Fetch Sota v2 locations and connect configs (fast timeouts, direct + proxy fallback).
-    def _fast_get(path: str, query: dict | None = None, timeout: int = 5) -> object:
-        last_exc: Exception | None = None
-        attempts = (
-            ("https://wifikitten.com", None),
-            ("https://lteswag.com", None),
-            ("https://meowconnect.com", None),
-            ("https://wifikitten.com", LIVE_PROXY),
-            ("https://lteswag.com", LIVE_PROXY),
-        )
-        for host, px in attempts:
-            try:
-                return sota_v2.get_json(
-                    path,
-                    key,
-                    hwid,
-                    query=query,
-                    host=host,
-                    timeout=timeout,
-                    backend="python",
-                    proxy_url=px,
-                    prefer_proxy=False,
-                )
-            except Exception as exc:
-                last_exc = exc
-        raise RuntimeError(f"sota v2 failed: {last_exc}")
+    if provider == "sota":
+        items = _collect_sota_items_polite(codes or CURATED_SOTA_GATES)
+    else:
+        items = _collect_blanc_items(codes or DEFAULT_BLANC_GATES)
 
-    gates_raw = _fast_get("/api/v2/public/connection/list", timeout=5)
-    if isinstance(gates_raw, dict) and "response" in gates_raw:
-        gates_raw = gates_raw["response"]
-    gates = [
-        (g["id"], str(g.get("shortname") or "").upper())
-        for g in (gates_raw or [])
-        if g.get("shortname") and str(g.get("shortname")).upper() not in EXCLUDED_GATES
-    ]
-    # Deduplicate by shortname preserving order
-    seen: set[str] = set()
-    uniq_gates: list[tuple[int, str]] = []
-    for gid, sn in gates:
-        if sn not in seen:
-            seen.add(sn)
-            uniq_gates.append((gid, sn))
-
-    def fetch_one(item: tuple[int, str]) -> tuple[str, dict | None]:
-        gid, sn = item
-        try:
-            resp = _fast_get("/api/v2/public/connection/connect", query={"gate_id": str(gid)}, timeout=4)
-            if isinstance(resp, dict) and "response" in resp:
-                resp = resp["response"]
-            outs = ((resp.get("configuration") or resp).get("outbounds") or []) if isinstance(resp, dict) else []
-            cands = [o for o in outs if o.get("type") in ("vless", "hysteria2", "trojan", "vmess", "shadowsocks")]
-            if not cands:
-                return sn, None
-            vless = [o for o in cands if o.get("type") == "vless"]
-            chosen = refresh._clean_outbound(dict(vless[0] if vless else cands[0]))
-            chosen["tag"] = f"out-{sn}"
-            return sn, chosen
-        except Exception:
-            return sn, None
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        fetched = list(ex.map(fetch_one, uniq_gates))
-
-    inbounds: list[dict] = []
-    outbounds: list[dict] = [{"type": "direct", "tag": "direct"}]
-    rules: list[dict] = []
-    port_map: dict[str, tuple[int, str]] = {}
-    base_port = 18420
-    for idx, (sn, out) in enumerate(fetched):
-        if not out:
-            continue
-        port = base_port + idx
-        in_tag = f"in-{sn}"
-        inbounds.append({"type": "http", "tag": in_tag, "listen": "127.0.0.1", "listen_port": port})
-        outbounds.append(out)
-        rules.append({"inbound": [in_tag], "outbound": out["tag"]})
-        port_map[sn] = (port, str(out.get("server") or ""))
-
-    ok_nodes: list[dict] = []
-    all_nodes: list[dict] = []
-    if port_map:
-        sb_cfg = {
-            "log": {"level": "error"},
-            "inbounds": inbounds,
-            "outbounds": outbounds,
-            "route": {"rules": rules, "final": "direct"},
-        }
-        td = tempfile.mkdtemp(prefix="sota-agy-probe-")
-        cfg_path = Path(td) / "sb.json"
-        cfg_path.write_text(json.dumps(sb_cfg), encoding="utf-8")
-        proc = subprocess.Popen(
-            [SINGBOX_BIN, "run", "-c", str(cfg_path)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        try:
-            time.sleep(1.0)
-            if proc.poll() is not None:
-                raise RuntimeError(f"sing-box exited early: {proc.stderr.read().decode('utf-8', 'replace')[:200]}")
-
-            def _run_one(item: tuple[str, tuple[int, str]]) -> dict:
-                sn, (port, srv) = item
-                r = _probe_via_http_proxy(f"http://127.0.0.1:{port}", timeout=4.5)
-                return {
-                    "code": sn,
-                    "ok": bool(r["ok"]),
-                    "ms": r["ms"],
-                    "gl": r["gl"],
-                    "server": srv,
-                }
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-                all_nodes = list(ex.map(_run_one, port_map.items()))
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except Exception:
-                proc.kill()
-                proc.wait(timeout=2)
-            shutil.rmtree(td, ignore_errors=True)
-
-    # Merge live active node if it passed even if pool gave a different server for same country.
+    all_nodes = _probe_outbounds_sequential(items)
     by_code = {n["code"]: n for n in all_nodes}
     if active_code and live_res.get("ok"):
-        cur_entry = by_code.get(active_code)
-        if not cur_entry or not cur_entry["ok"] or (
-            live_res["ms"] is not None and (cur_entry["ms"] is None or live_res["ms"] < cur_entry["ms"])
+        cur = by_code.get(active_code)
+        if not cur or not cur["ok"] or (
+            live_res["ms"] is not None and (cur["ms"] is None or live_res["ms"] < cur["ms"])
         ):
             by_code[active_code] = {
                 "code": active_code,
@@ -275,6 +210,7 @@ def run_probe() -> dict:
     ok_nodes.sort(key=lambda x: (x["ms"], x["code"]))
 
     result = {
+        "provider": provider,
         "probed_epoch": now,
         "active": {
             "code": active_code or "?",
@@ -292,11 +228,16 @@ def run_probe() -> dict:
 
 
 def main() -> int:
-    res = run_probe()
+    ap = argparse.ArgumentParser(description="Sequential AGY node probe (Blanc default, zero Sota bursts)")
+    ap.add_argument("--provider", choices=["blanc", "sota"], default="blanc")
+    ap.add_argument("--codes", default="", help="Optional comma-separated country codes")
+    args = ap.parse_args()
+    codes = tuple(c.strip().upper() for c in args.codes.split(",") if c.strip()) or None
+    res = run_probe(provider=args.provider, codes=codes)
     nodes_txt = " ".join(f"{n['code']}({n['ms']}ms)" for n in res["agy_nodes"][:10])
     act = res["active"]
     print(
-        f"active={act['code']} ok={act['ok']} gl={act['gl']} ms={act['ms']} | "
+        f"[{res['provider']}] active={act['code']} ok={act['ok']} gl={act['gl']} ms={act['ms']} | "
         f"agy_ok={res['ok_count']}/{res['probed_count']}: {nodes_txt}"
     )
     return 0

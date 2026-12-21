@@ -58,9 +58,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshSotaTray() {
         sotaQueue.async { [weak self] in
             let state = SotaClashClient.fetchState()
+            let manualOff = SotaClashClient.isManualOff()
             DispatchQueue.main.async {
                 if let state {
                     self?.applyTrayTitle(active: state.active, resolved: state.resolved)
+                } else if manualOff {
+                    self?.applyTrayTitle(active: "direct", resolved: "direct")
                 } else {
                     self?.applyTrayTitle(active: nil, resolved: nil)
                 }
