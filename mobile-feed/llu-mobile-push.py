@@ -28,6 +28,7 @@ ROG_CLASH_API = "http://127.0.0.1:9090"
 ANTIGRAVITY_OAUTH_GLOB = ".t3/userdata/providers/antigravity/*/antigravity-acp/antigravity-oauth-token"
 T3_STATE_DB = Path.home() / ".t3" / "userdata" / "statev2.sqlite"
 T3_ACTIVE_STATUSES = ("queued", "preparing", "starting", "running")
+T3_TERMINAL_SUBAGENT_STATUSES = ("completed", "failed", "cancelled", "interrupted", "idle", "stopped")
 OPENCODE_DB = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
 SECRETS_ENV = Path.home() / ".agents" / "skills" / ".secrets" / ".env"
 FEED_ENV = Path.home() / ".config" / "llu-mobile" / "feed.env"
@@ -102,10 +103,10 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
             pass
 
 
-def _count_rog_agents() -> int:
-    """Strictly read-only count of active T3 runs (<1 ms, mode=ro, query_only=ON)."""
+def _count_t3_agents() -> tuple[int, int]:
+    """Strictly read-only count of active T3 runs + active native subagents (~2 ms, mode=ro)."""
     if not T3_STATE_DB.is_file():
-        return 0
+        return 0, 0
     try:
         uri = T3_STATE_DB.resolve().as_uri() + "?mode=ro"
         con = sqlite3.connect(uri, uri=True, timeout=2.0, isolation_level=None)
@@ -120,18 +121,114 @@ def _count_rog_agents() -> int:
                 f"WHERE r.status IN ({marks}) "
                 f"  AND r.completed_at IS NULL "
                 f"  AND t.deleted_at IS NULL "
-                f"  AND t.archived_at IS NULL "
-                f"  AND r.ordinal = ("
-                f"    SELECT MAX(r2.ordinal) FROM orchestration_v2_projection_runs r2 "
-                f"    WHERE r2.thread_id = r.thread_id"
-                f"  )",
+                f"  AND t.archived_at IS NULL",
                 T3_ACTIVE_STATUSES,
             ).fetchone()
-            return int(row[0]) if row else 0
+            runs_cnt = int(row[0]) if row else 0
+
+            sub_cnt = 0
+            try:
+                term_marks = ",".join("?" for _ in T3_TERMINAL_SUBAGENT_STATUSES)
+                srow = con.execute(
+                    f"SELECT COUNT(DISTINCT s.subagent_id) "
+                    f"FROM orchestration_v2_projection_subagents s "
+                    f"JOIN orchestration_v2_projection_threads t ON t.thread_id = s.thread_id "
+                    f"WHERE s.completed_at IS NULL "
+                    f"  AND s.status NOT IN ({term_marks}) "
+                    f"  AND t.deleted_at IS NULL "
+                    f"  AND t.archived_at IS NULL "
+                    f"  AND (s.child_thread_id IS NULL OR s.child_thread_id NOT IN ("
+                    f"    SELECT r.thread_id FROM orchestration_v2_projection_runs r "
+                    f"    WHERE r.status IN ({marks}) AND r.completed_at IS NULL"
+                    f"  ))",
+                    T3_TERMINAL_SUBAGENT_STATUSES + T3_ACTIVE_STATUSES,
+                ).fetchone()
+                sub_cnt = int(srow[0]) if srow else 0
+            except sqlite3.OperationalError:
+                sub_cnt = 0
+
+            return runs_cnt, sub_cnt
         finally:
             con.close()
     except Exception:
+        return 0, 0
+
+
+def _count_external_agents() -> int:
+    """Count live non-T3 headless agent workers (ACP/CLI) via /proc (~15 ms, no subprocess)."""
+    procs: dict[int, tuple[int, list[str]]] = {}
+    my_uid = os.getuid()
+    my_pid = os.getpid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
         return 0
+
+    for pid_s in entries:
+        if not pid_s.isdigit():
+            continue
+        pid = int(pid_s)
+        if pid == my_pid:
+            continue
+        pdir = f"/proc/{pid}"
+        try:
+            if os.stat(pdir).st_uid != my_uid:
+                continue
+            raw_cmd = Path(f"{pdir}/cmdline").read_bytes()
+            if not raw_cmd:
+                continue
+            stat_txt = Path(f"{pdir}/stat").read_text(encoding="utf-8", errors="ignore")
+            rest = stat_txt.rsplit(")", 1)[1].split()
+            if rest[0] == "Z":
+                continue
+            ppid = int(rest[1])
+            argv = [a.decode("utf-8", "ignore") for a in raw_cmd.split(b"\x00") if a]
+            if argv:
+                procs[pid] = (ppid, argv)
+        except OSError:
+            continue
+
+    t3_pids: set[int] = set()
+    excluded_parents: set[int] = {my_pid}
+    for pid, (_, argv) in procs.items():
+        base = os.path.basename(argv[0])
+        if base == "t3" or "T3 Code" in argv[0]:
+            t3_pids.add(pid)
+        elif any("agy-usage-bridge" in a or "llu-mobile-push" in a for a in argv):
+            excluded_parents.add(pid)
+
+    ext = 0
+    for pid, (ppid, argv) in procs.items():
+        if ppid in t3_pids or ppid in excluded_parents:
+            continue
+        base = os.path.basename(argv[0])
+        parent_argv = procs.get(ppid, (0, []))[1]
+        parent_base = os.path.basename(parent_argv[0]) if parent_argv else ""
+        args = argv[1:]
+
+        if base in ("agy", "agy.real"):
+            # Skip shell/wrapper parent+child double count; skip usage/version/help/login commands.
+            if parent_base in ("agy", "agy.real"):
+                continue
+            if ("acp" in args[:2] or "-p" in args or "--print" in args) and "--version" not in args:
+                ext += 1
+        elif base == "opencode":
+            if "run" in args[:2]:
+                ext += 1
+        elif base == "codex" or (base == "node" and any(a.endswith("/codex.js") or a.endswith("/codex") for a in args[:2])):
+            if "exec" in args[:3]:
+                ext += 1
+        elif base == "claude" or (base == "node" and any("claude-code" in a for a in args[:2])):
+            if any(flag in args for flag in ("-p", "--print", "--input-format")) and "--version" not in args:
+                ext += 1
+
+    return ext
+
+
+def _count_rog_agents() -> int:
+    """Combined count: active T3 threads + active T3 native subagents + external headless workers."""
+    runs_cnt, sub_cnt = _count_t3_agents()
+    return runs_cnt + sub_cnt + _count_external_agents()
 
 
 def _read_rog_host_stats(now: float) -> dict:

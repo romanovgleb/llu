@@ -83,7 +83,7 @@ struct LLURootView: View {
 private enum HostCols {
     static let dotW: CGFloat = 6
     static let nameW: CGFloat = 21
-    static let agW: CGFloat = 11
+    static let agW: CGFloat = 13
     static let valW: CGFloat = 15
     static let gap: CGFloat = 2.5
 }
@@ -468,6 +468,7 @@ private struct HostMetricRow: View {
                         Text("\(ag)")
                             .font(.system(size: 7.5, weight: .bold))
                             .monospacedDigit()
+                            .minimumScaleFactor(0.75)
                             .foregroundColor(Color.primary.opacity(0.92))
                     } else {
                         CrossShape()

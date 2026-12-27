@@ -212,28 +212,49 @@ enum LLUPump {
         sqlite3_busy_timeout(handle, 1000)
         sqlite3_exec(handle, "PRAGMA query_only=ON;", nil, nil, nil)
 
-        let sql = """
+        let runsSql = """
         SELECT COUNT(DISTINCT r.thread_id)
         FROM orchestration_v2_projection_runs r
         JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
         WHERE r.status IN ('queued','preparing','starting','running')
           AND r.completed_at IS NULL
           AND t.deleted_at IS NULL
+          AND t.archived_at IS NULL;
+        """
+        var total = 0
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(handle, runsSql, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+            if sqlite3_step(s) == SQLITE_ROW {
+                total += max(0, Int(sqlite3_column_int(s, 0)))
+            }
+            sqlite3_finalize(s)
+        }
+
+        let subSql = """
+        SELECT COUNT(DISTINCT s.subagent_id)
+        FROM orchestration_v2_projection_subagents s
+        JOIN orchestration_v2_projection_threads t ON t.thread_id = s.thread_id
+        WHERE s.completed_at IS NULL
+          AND s.status NOT IN ('completed','failed','cancelled','interrupted','idle','stopped')
+          AND t.deleted_at IS NULL
           AND t.archived_at IS NULL
-          AND r.ordinal = (
-            SELECT MAX(r2.ordinal) FROM orchestration_v2_projection_runs r2
-            WHERE r2.thread_id = r.thread_id
+          AND (
+            s.child_thread_id IS NULL
+            OR s.child_thread_id NOT IN (
+              SELECT r.thread_id FROM orchestration_v2_projection_runs r
+              WHERE r.status IN ('queued','preparing','starting','running')
+                AND r.completed_at IS NULL
+            )
           );
         """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let s = stmt else {
-            return 0
+        var subStmt: OpaquePointer?
+        if sqlite3_prepare_v2(handle, subSql, -1, &subStmt, nil) == SQLITE_OK, let ss = subStmt {
+            if sqlite3_step(ss) == SQLITE_ROW {
+                total += max(0, Int(sqlite3_column_int(ss, 0)))
+            }
+            sqlite3_finalize(ss)
         }
-        defer { sqlite3_finalize(s) }
-        if sqlite3_step(s) == SQLITE_ROW {
-            return max(0, Int(sqlite3_column_int(s, 0)))
-        }
-        return 0
+        return total
     }
 
     // MARK: - Edge feed sync (push Mac load, pull ROG/Corp/Sota)
