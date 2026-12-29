@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 import WidgetKit
 
-// MARK: - Sota Country Model, Capabilities & Clash API Client
+// MARK: - Sota Country Model, Capabilities & Persistent Session State
 
 struct SotaCountryItem: Identifiable, Codable, Equatable {
     var id: String { tag }
@@ -16,12 +16,16 @@ struct SotaCountryItem: Identifiable, Codable, Equatable {
     let provider: String?
 
     var displayCode: String {
+        SotaCountryItem.shortDisplayCode(tag: tag, code: code)
+    }
+
+    static func shortDisplayCode(tag: String, code: String? = nil) -> String {
         if tag == "direct" { return "OFF" }
         let up = tag.uppercased()
         if up.hasPrefix("BLANC-") {
             return "B-" + up.dropFirst(6)
         }
-        return code
+        return (code?.isEmpty == false ? code! : tag)
     }
 
     var shortName: String {
@@ -119,6 +123,16 @@ enum ExitCapStore {
         guard let base else { return incoming }
         let newer = incoming.ts >= base.ts ? incoming : base
         let older = incoming.ts >= base.ts ? base : incoming
+
+        // Mac routes BitTorrent P2P via BLANC-SK in sing-box; never let a ROG p2p=false overwrite Mac's p2p observation
+        let macEntry: ExitCapability? = (incoming.host == "mac" && incoming.p2p != nil)
+            ? incoming
+            : ((base.host == "mac" && base.p2p != nil) ? base : nil)
+        let p2pVal = macEntry?.p2p ?? newer.p2p ?? older.p2p
+        let p2pMsVal = macEntry?.p2pMs ?? newer.p2pMs ?? older.p2pMs
+        let p2pDetVal = (macEntry?.p2pDetail?.isEmpty == false ? macEntry?.p2pDetail : nil)
+            ?? (newer.p2pDetail?.isEmpty == false ? newer.p2pDetail : older.p2pDetail)
+
         return ExitCapability(
             provider: newer.provider,
             code: newer.code,
@@ -127,9 +141,9 @@ enum ExitCapStore {
             agy: newer.agy ?? older.agy,
             agyMs: newer.agyMs ?? older.agyMs,
             agyDetail: (newer.agyDetail?.isEmpty == false ? newer.agyDetail : older.agyDetail),
-            p2p: newer.p2p ?? older.p2p,
-            p2pMs: newer.p2pMs ?? older.p2pMs,
-            p2pDetail: (newer.p2pDetail?.isEmpty == false ? newer.p2pDetail : older.p2pDetail),
+            p2p: p2pVal,
+            p2pMs: p2pMsVal,
+            p2pDetail: p2pDetVal,
             yt: newer.yt ?? older.yt,
             ytGl: (newer.ytGl?.isEmpty == false ? newer.ytGl : older.ytGl),
             ytDetail: (newer.ytDetail?.isEmpty == false ? newer.ytDetail : older.ytDetail),
@@ -159,6 +173,174 @@ enum ExitCapStore {
         return result
     }
 }
+
+enum SotaPhase: Equatable {
+    case idle
+    case switching(from: String?, to: String, stage: String)
+    case probing(tag: String)
+}
+
+/// Process-lifetime state shared between menu bar tray and floating popover.
+/// Keeps switch/probe progress alive even if the user closes and reopens the popover.
+final class SotaSessionState: ObservableObject {
+    static let shared = SotaSessionState()
+
+    @Published var phase: SotaPhase = .idle
+    @Published var activeTag: String = ""
+    @Published var resolvedTag: String = ""
+    @Published var isOffline: Bool = false
+    @Published var isManualOff: Bool = false
+    @Published var exitCaps: [String: ExitCapability] = [:]
+    @Published var lastError: String? = nil
+    @Published var providerName: String = "sota"
+
+    var onTrayUpdate: (() -> Void)?
+    var onSwitchSettled: ((Bool, Bool, Bool) -> Void)? // (ok, agyBroken, isOff)
+
+    private var stageWorkItem: DispatchWorkItem?
+
+    var isSwitching: Bool {
+        if case .switching = phase { return true }
+        return false
+    }
+
+    var isProbing: Bool {
+        if case .probing = phase { return true }
+        return false
+    }
+
+    var isTransitioning: Bool {
+        isSwitching || isProbing
+    }
+
+    var switchingTargetTag: String? {
+        if case .switching(_, let to, _) = phase { return to }
+        return nil
+    }
+
+    var activeCap: ExitCapability? {
+        let target = resolvedTag.isEmpty ? activeTag : resolvedTag
+        guard !target.isEmpty, target != "direct" else { return nil }
+        let key = SotaCountryItem.normalizedCapKey(provider: providerName, tag: target)
+        return exitCaps[key]
+    }
+
+    func notifyTray() {
+        onTrayUpdate?()
+    }
+
+    func startProbe(delay: TimeInterval = 0.0, notifySettled: Bool = false) {
+        let target = resolvedTag.isEmpty ? activeTag : resolvedTag
+        guard !target.isEmpty, target != "direct", !isOffline, !isManualOff else {
+            if notifySettled {
+                onSwitchSettled?(true, false, true)
+            }
+            return
+        }
+        phase = .probing(tag: target)
+        notifyTray()
+
+        SotaClashClient.probeActiveInBackground(delay: delay) { [weak self] merged in
+            guard let self else { return }
+            self.exitCaps = merged
+            if case .probing = self.phase {
+                self.phase = .idle
+            }
+            self.notifyTray()
+            if notifySettled {
+                let agyBroken = (self.activeCap?.agy == false)
+                self.onSwitchSettled?(true, agyBroken, false)
+            }
+        }
+    }
+
+    func startSwitch(to tag: String, isOnDemand: Bool) {
+        guard !isSwitching else { return }
+        stageWorkItem?.cancel()
+        stageWorkItem = nil
+        lastError = nil
+
+        let fromTag = (isOffline || isManualOff || activeTag == "direct" || activeTag.isEmpty) ? nil : activeTag
+        let shortTo = SotaCountryItem.shortDisplayCode(tag: tag)
+
+        let initialStage: String
+        if tag == "direct" {
+            initialStage = "Останавливаю демон (снимаю utun98)..."
+        } else if isOffline || isManualOff {
+            initialStage = "Запускаю туннель \(shortTo)..."
+        } else if isOnDemand {
+            initialStage = "Получаю узел \(shortTo)..."
+        } else {
+            initialStage = "Переключаю на \(shortTo)..."
+        }
+
+        phase = .switching(from: fromTag, to: tag, stage: initialStage)
+        notifyTray()
+
+        if tag != "direct" && (isOnDemand || isOffline || isManualOff) {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                if case .switching(let f, let t, _) = self.phase, t == tag {
+                    self.phase = .switching(from: f, to: t, stage: "Перезапускаю туннель utun98...")
+                    self.notifyTray()
+                }
+            }
+            stageWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: item)
+        }
+
+        let finishSwitch: (Bool, String?, String?, String?, Bool) -> Void = { [weak self] ok, err, newActive, newResolved, isOff in
+            guard let self else { return }
+            self.stageWorkItem?.cancel()
+            self.stageWorkItem = nil
+
+            if !ok {
+                self.phase = .idle
+                self.lastError = err ?? "Ошибка переключения"
+                self.notifyTray()
+                self.onSwitchSettled?(false, false, false)
+                return
+            }
+
+            if isOff {
+                self.isOffline = true
+                self.isManualOff = true
+                self.activeTag = "direct"
+                self.resolvedTag = "direct"
+                self.phase = .idle
+                self.notifyTray()
+                self.onSwitchSettled?(true, false, true)
+                return
+            }
+
+            self.isOffline = false
+            self.isManualOff = false
+            self.activeTag = newActive ?? tag
+            self.resolvedTag = newResolved ?? self.activeTag
+            self.startProbe(delay: 0.7, notifySettled: true)
+        }
+
+        if tag == "direct" {
+            SotaClashClient.realOff { ok, err in
+                finishSwitch(ok, err, "direct", "direct", true)
+            }
+            return
+        }
+
+        if isOffline || isManualOff {
+            SotaClashClient.realOn(tag: tag) { ok, err, active, resolved in
+                finishSwitch(ok, err, active, resolved, false)
+            }
+            return
+        }
+
+        SotaClashClient.switchTo(tag: tag) { ok, err, active, resolved in
+            finishSwitch(ok, err, active, resolved, false)
+        }
+    }
+}
+
+// MARK: - Clash & CLI Client
 
 enum SotaClashClient {
     static let baseURL = "http://127.0.0.1:9090"
@@ -207,8 +389,6 @@ enum SotaClashClient {
         return (proc.terminationStatus == 0, msg.isEmpty ? out : msg)
     }
 
-    /// Passive zero-Sota-API capability check on the already-active exit.
-    /// Safe to invoke detached after switch (survives panel dismissal).
     static func probeActiveInBackground(
         delay: TimeInterval = 0.0,
         completion: (([String: ExitCapability]) -> Void)? = nil
@@ -319,7 +499,6 @@ enum SotaClashClient {
 
     static func switchTo(tag: String, completion: @escaping (Bool, String?, String?, String?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            // If tag is an on-demand Sota country not currently loaded in Clash, delegate to CLI (1 polite connect)
             if let cur = fetchState(), !cur.all.contains(tag) {
                 let (cliOk, msg) = runTunCLI(["switch", tag], timeout: 25.0)
                 var finalActive: String? = nil
@@ -392,26 +571,6 @@ enum SotaClashClient {
         }
     }
 
-    static func probeDelay(tag: String, completion: @escaping (Int?) -> Void) {
-        let encTag = tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? tag
-        let testURL = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
-        guard let url = URL(string: "\(baseURL)/proxies/\(encTag)/delay?url=\(testURL)&timeout=2500") else {
-            completion(nil)
-            return
-        }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 3.0
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            var ms: Int? = nil
-            if let data,
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let d = obj["delay"] as? Int, d > 0 {
-                ms = d
-            }
-            DispatchQueue.main.async { completion(ms) }
-        }.resume()
-    }
-
     private static func syncGetJSON(url: URL, timeout: TimeInterval) -> [String: Any]? {
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
@@ -440,40 +599,26 @@ final class SotaPickerModel: ObservableObject {
         didSet { selectedIndex = 0 }
     }
     @Published var items: [SotaCountryItem] = []
-    @Published var activeTag: String = ""
-    @Published var resolvedTag: String = ""
-    @Published var exitCaps: [String: ExitCapability] = [:]
+    @Published var loadedTags: Set<String> = []
     @Published var selectedIndex: Int = 0
     @Published var statusMessage: String? = nil
-    @Published var isOffline: Bool = false
-    @Published var isManualOff: Bool = false
-    @Published var isSwitching: Bool = false
-    @Published var isProbingActive: Bool = false
+
+    let session = SotaSessionState.shared
+
+    var onDismiss: (() -> Void)?
+    var onCountryChanged: ((String?, String?) -> Void)?
 
     var providerLabel: String {
         if let p = items.first(where: { $0.provider != nil && $0.tag != "direct" })?.provider?.uppercased() {
             return p
         }
-        return "VPN"
+        return session.providerName.uppercased()
     }
-
-    var onDismiss: (() -> Void)?
-    var onCountryChanged: ((String?, String?) -> Void)?
 
     var activeItem: SotaCountryItem? {
-        let target = resolvedTag.isEmpty ? activeTag : resolvedTag
+        let target = session.resolvedTag.isEmpty ? session.activeTag : session.resolvedTag
         guard !target.isEmpty, target != "direct" else { return nil }
         return items.first(where: { $0.tag == target })
-    }
-
-    var activeCap: ExitCapability? {
-        if let item = activeItem {
-            return cap(for: item)
-        }
-        let target = resolvedTag.isEmpty ? activeTag : resolvedTag
-        guard !target.isEmpty, target != "direct" else { return nil }
-        let key = SotaCountryItem.normalizedCapKey(provider: providerLabel.lowercased(), tag: target)
-        return exitCaps[key]
     }
 
     var totalExitCount: Int {
@@ -482,7 +627,7 @@ final class SotaPickerModel: ObservableObject {
 
     func cap(for item: SotaCountryItem) -> ExitCapability? {
         guard item.tag != "direct" else { return nil }
-        return exitCaps[item.capKey]
+        return session.exitCaps[item.capKey]
     }
 
     func toggleFilter(_ filter: ExitCapFilter) {
@@ -548,21 +693,32 @@ final class SotaPickerModel: ObservableObject {
     }
 
     var footerLeftText: String {
-        if isProbingActive {
-            return "Проверяю активный выход..."
+        switch session.phase {
+        case .switching(_, _, let stage):
+            return stage
+        case .probing:
+            return "Проверяю AGY · P2P · YT · AI..."
+        case .idle:
+            if !activeFilters.isEmpty || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let shown = filteredItems.filter { $0.tag != "direct" }.count
+                return "\(shown) из \(totalExitCount) подходят под фильтр"
+            }
+            return "\(totalExitCount) стран · 0 сканов Sota API"
         }
-        if !activeFilters.isEmpty || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let shown = filteredItems.filter { $0.tag != "direct" }.count
-            return "\(shown) из \(totalExitCount) подходят под фильтр"
-        }
-        return "\(totalExitCount) стран · 0 сканов Sota API"
     }
 
     var footerRightText: String {
-        guard let c = activeCap else {
-            return isOffline || activeTag == "direct" ? "VPN выкл" : "кэш"
+        switch session.phase {
+        case .switching:
+            return "переключаю"
+        case .probing:
+            return "тест"
+        case .idle:
+            guard let c = session.activeCap else {
+                return session.isOffline || session.activeTag == "direct" ? "VPN выкл" : "кэш"
+            }
+            return "кэш · \(Self.formatAge(ts: c.ts, host: c.host))"
         }
-        return "кэш · \(Self.formatAge(ts: c.ts, host: c.host))"
     }
 
     static func formatAge(ts: Int, host: String?) -> String {
@@ -607,12 +763,41 @@ final class SotaPickerModel: ObservableObject {
     func reload() {
         query = ""
         selectedIndex = 0
-        statusMessage = nil
-        exitCaps = ExitCapStore.loadMerged()
+        statusMessage = session.lastError
+        session.exitCaps = ExitCapStore.loadMerged()
 
-        if exitCaps.isEmpty {
+        if session.exitCaps.isEmpty {
             SotaClashClient.ensureSeedIfNeeded { [weak self] merged in
-                self?.exitCaps = merged
+                self?.session.exitCaps = merged
+                self?.session.notifyTray()
+            }
+        }
+
+        // Hook completion callback for this live popover instance
+        session.onSwitchSettled = { [weak self] ok, agyBroken, isOff in
+            guard let self else { return }
+            self.onCountryChanged?(self.session.activeTag, self.session.resolvedTag)
+            if !ok {
+                self.statusMessage = self.session.lastError
+                return
+            }
+            // Reload countries list so newly-built gate reflects live status
+            DispatchQueue.global(qos: .userInitiated).async {
+                let state = SotaClashClient.fetchState()
+                let countries = SotaClashClient.loadCountries(availableTags: state?.all ?? [])
+                DispatchQueue.main.async {
+                    self.items = countries
+                    self.loadedTags = Set(state?.all ?? [])
+                }
+            }
+            // Keep popover open if AGY failed so user immediately sees the AGY! warning;
+            // otherwise auto-dismiss cleanly after letting the checkmark + fresh icons settle.
+            if !agyBroken {
+                let wait: TimeInterval = isOff ? 0.35 : 0.65
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                    guard let self, !self.session.isTransitioning else { return }
+                    self.onDismiss?()
+                }
             }
         }
 
@@ -622,51 +807,55 @@ final class SotaPickerModel: ObservableObject {
             let countries = SotaClashClient.loadCountries(availableTags: state?.all ?? [])
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.items = countries
+                self.loadedTags = Set(state?.all ?? [])
+                if let p = countries.first(where: { $0.provider != nil && $0.tag != "direct" })?.provider {
+                    self.session.providerName = p.lowercased()
+                }
+                guard !self.session.isTransitioning else { return }
                 if let state {
-                    self.isOffline = false
-                    self.isManualOff = false
-                    self.activeTag = state.active
-                    self.resolvedTag = state.resolved
-                    self.items = countries
+                    self.session.isOffline = false
+                    self.session.isManualOff = false
+                    self.session.activeTag = state.active
+                    self.session.resolvedTag = state.resolved
+                    self.statusMessage = self.session.lastError
+                    self.session.notifyTray()
                     self.maybeAutoProbeActive()
                 } else {
-                    self.isOffline = true
-                    self.isManualOff = manualOff
-                    self.activeTag = manualOff ? "direct" : ""
-                    self.resolvedTag = manualOff ? "direct" : ""
-                    self.items = countries
+                    self.session.isOffline = true
+                    self.session.isManualOff = manualOff
+                    self.session.activeTag = manualOff ? "direct" : ""
+                    self.session.resolvedTag = manualOff ? "direct" : ""
                     self.statusMessage = manualOff ? "Демон остановлен (utun98 снят)" : "vpn-tun не отвечает (:9090)"
+                    self.session.notifyTray()
                 }
             }
         }
     }
 
     private func maybeAutoProbeActive() {
-        guard !isOffline, !isManualOff, activeTag != "direct", !activeTag.isEmpty else { return }
+        guard !session.isOffline, !session.isManualOff, session.activeTag != "direct", !session.activeTag.isEmpty else { return }
         let now = Int(Date().timeIntervalSince1970)
-        if let c = activeCap, c.host != "seed", (now - c.ts) < 1800 {
+        if let c = session.activeCap, c.host != "seed", (now - c.ts) < 1800 {
             return
         }
         probeActiveNow()
     }
 
     func probeActiveNow() {
-        guard !isProbingActive, !isOffline, !isManualOff, activeTag != "direct" else { return }
-        isProbingActive = true
-        SotaClashClient.probeActiveInBackground(delay: 0.0) { [weak self] merged in
-            guard let self else { return }
-            self.isProbingActive = false
-            self.exitCaps = merged
-        }
+        guard !session.isTransitioning, !session.isOffline, !session.isManualOff, session.activeTag != "direct" else { return }
+        session.startProbe(delay: 0.0, notifySettled: false)
     }
 
     func moveSelection(_ delta: Int) {
+        guard !session.isSwitching else { return }
         let count = filteredItems.count
         guard count > 0 else { return }
         selectedIndex = max(0, min(count - 1, selectedIndex + delta))
     }
 
     func pickSelected() {
+        guard !session.isSwitching else { return }
         let list = filteredItems
         if !list.isEmpty {
             let idx = max(0, min(list.count - 1, selectedIndex))
@@ -684,7 +873,8 @@ final class SotaPickerModel: ObservableObject {
     }
 
     func toggleOnOff() {
-        if isOffline || isManualOff || activeTag == "direct" {
+        guard !session.isSwitching else { return }
+        if session.isOffline || session.isManualOff || session.activeTag == "direct" {
             let preferred = items.contains(where: { $0.tag == "AUTO" }) ? "AUTO" : (items.first(where: { $0.tag != "direct" })?.tag ?? "AUTO")
             pickTag(preferred)
         } else {
@@ -693,66 +883,14 @@ final class SotaPickerModel: ObservableObject {
     }
 
     func pickTag(_ tag: String) {
-        guard !isSwitching else { return }
-        isSwitching = true
+        guard !session.isSwitching else { return }
         statusMessage = nil
-
-        // Real OFF: bootout daemon and remove utun98 completely
-        if tag == "direct" {
-            SotaClashClient.realOff { [weak self] ok, err in
-                guard let self else { return }
-                self.isSwitching = false
-                if ok {
-                    self.isOffline = true
-                    self.isManualOff = true
-                    self.activeTag = "direct"
-                    self.resolvedTag = "direct"
-                    self.onCountryChanged?("direct", "direct")
-                    self.onDismiss?()
-                } else {
-                    self.statusMessage = err ?? "Ошибка выключения"
-                }
-            }
-            return
-        }
-
-        // Real ON if daemon is currently stopped
-        if isOffline || isManualOff {
-            SotaClashClient.realOn(tag: tag) { [weak self] ok, err, active, resolved in
-                guard let self else { return }
-                self.isSwitching = false
-                if ok {
-                    self.isOffline = false
-                    self.isManualOff = false
-                    self.activeTag = active ?? tag
-                    self.resolvedTag = resolved ?? self.activeTag
-                    self.onCountryChanged?(self.activeTag, self.resolvedTag)
-                    SotaClashClient.probeActiveInBackground(delay: 1.5)
-                    self.onDismiss?()
-                } else {
-                    self.statusMessage = err ?? "Ошибка запуска"
-                }
-            }
-            return
-        }
-
-        SotaClashClient.switchTo(tag: tag) { [weak self] ok, err, active, resolved in
-            guard let self else { return }
-            self.isSwitching = false
-            if ok {
-                self.activeTag = active ?? tag
-                self.resolvedTag = resolved ?? self.activeTag
-                self.onCountryChanged?(self.activeTag, self.resolvedTag)
-                SotaClashClient.probeActiveInBackground(delay: 1.5)
-                self.onDismiss?()
-            } else {
-                self.statusMessage = err ?? "Ошибка переключения"
-            }
-        }
+        let isOnDemand = (tag != "direct") && !loadedTags.contains(tag)
+        session.startSwitch(to: tag, isOnDemand: isOnDemand)
     }
 }
 
-// MARK: - Monochrome Capability Icon Slot
+// MARK: - Monochrome UI Components
 
 private struct CapIconSlot: View {
     let filter: ExitCapFilter
@@ -785,20 +923,101 @@ private struct CapIconSlot: View {
     }
 }
 
-// MARK: - Monochrome SwiftUI Picker View (Variant A)
+private struct PulsingCapIcons: View {
+    let cap: ExitCapability?
+    let isPulsing: Bool
+    @State private var dim = false
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(ExitCapFilter.allCases) { f in
+                CapIconSlot(filter: f, value: f.value(in: cap))
+            }
+        }
+        .opacity(isPulsing ? (dim ? 0.25 : 0.85) : 1.0)
+        .onAppear { updateAnim(isPulsing) }
+        .onChange(of: isPulsing) { _, active in updateAnim(active) }
+    }
+
+    private func updateAnim(_ active: Bool) {
+        if active {
+            withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
+                dim = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.15)) {
+                dim = false
+            }
+        }
+    }
+}
+
+private struct IndeterminateProgressLine: View {
+    let active: Bool
+    @State private var travel = false
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(Color.primary.opacity(active ? 0.12 : 0.18))
+                if active {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.82))
+                        .frame(width: max(64, geo.size.width * 0.30))
+                        .offset(x: travel ? geo.size.width : -max(64, geo.size.width * 0.30))
+                }
+            }
+        }
+        .frame(height: active ? 1.75 : 0.75)
+        .clipped()
+        .onAppear {
+            if active { startSlide() }
+        }
+        .onChange(of: active) { _, on in
+            if on {
+                travel = false
+                DispatchQueue.main.async { startSlide() }
+            } else {
+                travel = false
+            }
+        }
+    }
+
+    private func startSlide() {
+        withAnimation(.linear(duration: 1.05).repeatForever(autoreverses: false)) {
+            travel = true
+        }
+    }
+}
+
+// MARK: - Monochrome SwiftUI Picker View (Variant A + Live Transition UX)
 
 private struct SotaPickerView: View {
     @ObservedObject var model: SotaPickerModel
+    @ObservedObject var session: SotaSessionState
     @FocusState private var searchFocused: Bool
 
     private var activeBadgeText: String {
-        if model.isManualOff || model.activeTag == "direct" { return "OFF" }
-        if model.isOffline { return "DOWN" }
-        let display = model.activeItem?.displayCode ?? model.activeTag
-        if model.activeTag == "AUTO" && !model.resolvedTag.isEmpty && model.resolvedTag != "AUTO" {
-            return "AUTO -> \(model.resolvedTag)"
+        switch session.phase {
+        case .switching(let from, let to, _):
+            let toCode = SotaCountryItem.shortDisplayCode(tag: to)
+            if let from, !from.isEmpty, from != "direct" {
+                let fromCode = SotaCountryItem.shortDisplayCode(tag: from)
+                return "\(fromCode) → \(toCode)"
+            }
+            return "→ \(toCode)"
+        case .probing(let tag):
+            return SotaCountryItem.shortDisplayCode(tag: tag)
+        case .idle:
+            if session.isManualOff || session.activeTag == "direct" { return "OFF" }
+            if session.isOffline { return "DOWN" }
+            let display = model.activeItem?.displayCode ?? SotaCountryItem.shortDisplayCode(tag: session.activeTag)
+            if session.activeTag == "AUTO" && !session.resolvedTag.isEmpty && session.resolvedTag != "AUTO" {
+                return "AUTO → \(session.resolvedTag)"
+            }
+            return display.isEmpty ? "..." : display
         }
-        return display.isEmpty ? "..." : display
     }
 
     var body: some View {
@@ -809,20 +1028,52 @@ private struct SotaPickerView: View {
                     .font(.system(size: 10, weight: .bold))
                     .foregroundColor(Color.primary.opacity(0.45))
 
-                Text(activeBadgeText)
-                    .font(.system(size: 10, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundColor(model.activeTag == "direct" || model.isOffline ? Color(nsColor: .windowBackgroundColor) : Color.primary.opacity(0.92))
-                    .padding(.horizontal, 6)
+                HStack(spacing: 4) {
+                    if session.isSwitching {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.55)
+                            .frame(width: 10, height: 10)
+                    }
+                    Text(activeBadgeText)
+                        .font(.system(size: 10, weight: .semibold))
+                        .monospacedDigit()
+                }
+                .foregroundColor(
+                    (!session.isSwitching && (session.activeTag == "direct" || session.isOffline))
+                        ? Color(nsColor: .windowBackgroundColor)
+                        : Color.primary.opacity(0.92)
+                )
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(
+                            (!session.isSwitching && (session.activeTag == "direct" || session.isOffline))
+                                ? Color.primary.opacity(0.88)
+                                : Color.primary.opacity(session.isSwitching ? 0.16 : 0.10)
+                        )
+                )
+
+                // Live status indicator for currently active exit
+                if case .probing = session.phase {
+                    HStack(spacing: 4) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.52)
+                            .frame(width: 9, height: 9)
+                        Text("тест")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundColor(Color.primary.opacity(0.62))
+                    }
+                    .padding(.horizontal, 5)
                     .padding(.vertical, 2)
                     .background(
                         RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(model.activeTag == "direct" || model.isOffline ? Color.primary.opacity(0.88) : Color.primary.opacity(0.10))
+                            .fill(Color.primary.opacity(0.07))
                     )
-
-                // Live status indicator for currently active exit
-                if !model.isOffline && !model.isManualOff && model.activeTag != "direct",
-                   let curCap = model.activeCap {
+                } else if !session.isSwitching && !session.isOffline && !session.isManualOff && session.activeTag != "direct",
+                          let curCap = session.activeCap {
                     if curCap.agy == false {
                         Text("AGY!")
                             .font(.system(size: 9, weight: .bold))
@@ -857,38 +1108,40 @@ private struct SotaPickerView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(Color.primary.opacity(model.isProbingActive ? 0.90 : 0.55))
-                        .rotationEffect(.degrees(model.isProbingActive ? 360 : 0))
+                        .foregroundColor(Color.primary.opacity(session.isProbing ? 0.90 : 0.55))
+                        .rotationEffect(.degrees(session.isProbing ? 360 : 0))
                         .animation(
-                            model.isProbingActive
+                            session.isProbing
                                 ? .linear(duration: 0.9).repeatForever(autoreverses: false)
                                 : .default,
-                            value: model.isProbingActive
+                            value: session.isProbing
                         )
                         .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.plain)
-                .disabled(model.isProbingActive || model.isOffline || model.activeTag == "direct")
+                .disabled(session.isTransitioning || session.isOffline || session.activeTag == "direct")
                 .help("Перепроверить текущий активный выход (0 запросов к Sota API)")
 
                 Button {
                     model.toggleOnOff()
                 } label: {
-                    Text((model.isOffline || model.isManualOff || model.activeTag == "direct") ? "ON" : "OFF")
+                    Text((session.isOffline || session.isManualOff || session.activeTag == "direct") ? "ON" : "OFF")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(Color.primary.opacity(0.78))
+                        .foregroundColor(Color.primary.opacity(session.isSwitching ? 0.35 : 0.78))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .stroke(Color.primary.opacity(0.22), lineWidth: 0.75)
+                                .stroke(Color.primary.opacity(session.isSwitching ? 0.10 : 0.22), lineWidth: 0.75)
                         )
                 }
                 .buttonStyle(.plain)
+                .disabled(session.isSwitching)
             }
             .padding(.horizontal, 12)
             .padding(.top, 10)
             .padding(.bottom, 7)
+            .fixedSize(horizontal: false, vertical: true)
 
             // Search / input box
             HStack(spacing: 6) {
@@ -899,6 +1152,7 @@ private struct SotaPickerView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
                     .focused($searchFocused)
+                    .disabled(session.isSwitching)
                     .onSubmit {
                         model.pickSelected()
                     }
@@ -925,6 +1179,7 @@ private struct SotaPickerView: View {
             )
             .padding(.horizontal, 10)
             .padding(.bottom, 7)
+            .fixedSize(horizontal: false, vertical: true)
 
             // Filter chips bar
             HStack(spacing: 5) {
@@ -952,6 +1207,7 @@ private struct SotaPickerView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .disabled(session.isSwitching)
                     .help("Фильтр: \(f.helpText)")
                 }
 
@@ -972,16 +1228,20 @@ private struct SotaPickerView: View {
             }
             .padding(.horizontal, 10)
             .padding(.bottom, 8)
+            .fixedSize(horizontal: false, vertical: true)
 
-            if let msg = model.statusMessage {
+            if let msg = model.statusMessage, !msg.isEmpty {
                 Text(msg)
                     .font(.system(size: 10))
-                    .foregroundColor(Color.primary.opacity(0.65))
+                    .foregroundColor(Color.primary.opacity(0.70))
+                    .lineLimit(2)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 6)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            Divider().opacity(0.35)
+            // Sleek divider that animates as a monochrome progress line while switching/probing
+            IndeterminateProgressLine(active: session.isTransitioning)
 
             // Column mini-header aligned with the 4 capability columns
             HStack(spacing: 0) {
@@ -1000,15 +1260,16 @@ private struct SotaPickerView: View {
                             .help(f.helpText)
                     }
                 }
-                .padding(.trailing, 18) // matches gap(6) + checkmark(12)
+                .padding(.trailing, 20) // matches gap(6) + statusSlot(14)
             }
             .padding(.horizontal, 14)
             .padding(.top, 4.5)
             .padding(.bottom, 3.5)
+            .fixedSize(horizontal: false, vertical: true)
 
             Divider().opacity(0.16)
 
-            // Country list
+            // Country list (flexible height so footer never clips)
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(spacing: 2) {
@@ -1019,8 +1280,10 @@ private struct SotaPickerView: View {
                                 .padding(.vertical, 24)
                         } else {
                             ForEach(Array(model.filteredItems.enumerated()), id: \.element.id) { idx, item in
-                                let isCur = (item.tag == model.activeTag)
-                                let isSel = (idx == model.selectedIndex)
+                                let isCur = (item.tag == session.activeTag)
+                                let isTarget = (item.tag == session.switchingTargetTag)
+                                let isProbingThis = (session.isProbing && isCur)
+                                let isSel = (idx == model.selectedIndex && !session.isSwitching)
                                 let itemCap = model.cap(for: item)
 
                                 Button {
@@ -1035,42 +1298,49 @@ private struct SotaPickerView: View {
                                             .font(.system(size: 11, weight: .semibold))
                                             .monospacedDigit()
                                             .lineLimit(1)
-                                            .foregroundColor(Color.primary.opacity(isCur ? 1.0 : 0.86))
+                                            .foregroundColor(Color.primary.opacity((isCur || isTarget) ? 1.0 : 0.86))
                                             .frame(width: 36, alignment: .leading)
 
                                         Text(item.shortName)
-                                            .font(.system(size: 11, weight: isCur ? .semibold : .regular))
-                                            .foregroundColor(Color.primary.opacity(isCur ? 0.96 : 0.72))
+                                            .font(.system(size: 11, weight: (isCur || isTarget) ? .semibold : .regular))
+                                            .foregroundColor(Color.primary.opacity((isCur || isTarget) ? 0.96 : 0.72))
                                             .lineLimit(1)
                                             .truncationMode(.tail)
 
                                         Spacer(minLength: 4)
 
                                         if item.tag != "direct" {
-                                            HStack(spacing: 2) {
-                                                ForEach(ExitCapFilter.allCases) { f in
-                                                    CapIconSlot(filter: f, value: f.value(in: itemCap))
-                                                }
-                                            }
+                                            PulsingCapIcons(cap: itemCap, isPulsing: isProbingThis)
                                         }
 
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 9.5, weight: .bold))
-                                            .foregroundColor(Color.primary.opacity(isCur ? 0.92 : 0.0))
-                                            .frame(width: 12)
+                                        ZStack {
+                                            if isTarget {
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                                    .scaleEffect(0.55)
+                                            } else if isCur {
+                                                Image(systemName: "checkmark")
+                                                    .font(.system(size: 9.5, weight: .bold))
+                                                    .foregroundColor(Color.primary.opacity(session.isSwitching ? 0.35 : 0.92))
+                                            }
+                                        }
+                                        .frame(width: 14, height: 14)
                                     }
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 5)
                                     .background(
                                         RoundedRectangle(cornerRadius: 5, style: .continuous)
                                             .fill(
-                                                isSel ? Color.primary.opacity(0.14) :
-                                                (isCur ? Color.primary.opacity(0.06) : Color.clear)
+                                                isTarget ? Color.primary.opacity(0.16) :
+                                                (isSel ? Color.primary.opacity(0.14) :
+                                                (isCur ? Color.primary.opacity(0.06) : Color.clear))
                                             )
                                     )
+                                    .opacity(session.isSwitching && !isTarget ? 0.48 : 1.0)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(session.isSwitching)
                                 .help(model.tooltip(for: item))
                                 .id(item.id)
                             }
@@ -1079,6 +1349,7 @@ private struct SotaPickerView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 5)
                 }
+                .frame(maxHeight: .infinity)
                 .onChange(of: model.selectedIndex) { _, newIdx in
                     let list = model.filteredItems
                     if newIdx >= 0 && newIdx < list.count {
@@ -1089,23 +1360,26 @@ private struct SotaPickerView: View {
 
             Divider().opacity(0.25)
 
-            // Footer strip
-            HStack {
+            // Footer strip (pinned, never clipped)
+            HStack(spacing: 6) {
                 Text(model.footerLeftText)
-                    .font(.system(size: 9.5))
-                    .foregroundColor(Color.primary.opacity(0.42))
+                    .font(.system(size: 9.5, weight: session.isTransitioning ? .medium : .regular))
+                    .foregroundColor(Color.primary.opacity(session.isTransitioning ? 0.78 : 0.44))
                     .lineLimit(1)
-                Spacer()
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
                 Text(model.footerRightText)
                     .font(.system(size: 9.5))
                     .monospacedDigit()
-                    .foregroundColor(Color.primary.opacity(0.42))
+                    .foregroundColor(Color.primary.opacity(0.44))
+                    .lineLimit(1)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color.black.opacity(0.12))
+            .padding(.vertical, 7)
+            .background(Color.black.opacity(0.14))
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(width: 312, height: 434)
+        .frame(width: 312, height: 456)
         .background(VisualEffectBackground())
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
@@ -1169,10 +1443,10 @@ final class SotaPickerController: NSObject, NSWindowDelegate {
             keyMonitor = nil
         }
         panel?.orderOut(nil)
-        // Release SwiftUI view hierarchy so background footprint stays minimal (~10 MB)
         panel?.contentViewController = nil
         panel = nil
         model = nil
+        SotaSessionState.shared.onSwitchSettled = nil
     }
 
     private func openPanel(below anchorRect: NSRect?) {
@@ -1189,7 +1463,7 @@ final class SotaPickerController: NSObject, NSWindowDelegate {
         self.model = m
 
         let w: CGFloat = 312
-        let h: CGFloat = 434
+        let h: CGFloat = 456
         let p = KeyablePanel(
             contentRect: NSRect(x: 0, y: 0, width: w, height: h),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -1204,7 +1478,7 @@ final class SotaPickerController: NSObject, NSWindowDelegate {
         p.isMovableByWindowBackground = true
         p.hidesOnDeactivate = false
         p.delegate = self
-        p.contentViewController = NSHostingController(rootView: SotaPickerView(model: m))
+        p.contentViewController = NSHostingController(rootView: SotaPickerView(model: m, session: SotaSessionState.shared))
 
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
