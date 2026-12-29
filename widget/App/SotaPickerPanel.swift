@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 import WidgetKit
 
-// MARK: - Sota Country Model & Clash API Client
+// MARK: - Sota Country Model, Capabilities & Clash API Client
 
 struct SotaCountryItem: Identifiable, Codable, Equatable {
     var id: String { tag }
@@ -16,7 +16,147 @@ struct SotaCountryItem: Identifiable, Codable, Equatable {
     let provider: String?
 
     var displayCode: String {
-        tag == "direct" ? "OFF" : code
+        if tag == "direct" { return "OFF" }
+        let up = tag.uppercased()
+        if up.hasPrefix("BLANC-") {
+            return "B-" + up.dropFirst(6)
+        }
+        return code
+    }
+
+    var shortName: String {
+        if name.hasSuffix(" (резерв)") {
+            return String(name.dropLast(" (резерв)".count))
+        }
+        return name
+    }
+
+    var capKey: String {
+        SotaCountryItem.normalizedCapKey(provider: provider, tag: tag, code: code)
+    }
+
+    static func normalizedCapKey(provider: String?, tag: String, code: String? = nil) -> String {
+        let raw = tag.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if raw.hasPrefix("BLANC-") {
+            return "blanc:\(raw.dropFirst(6))"
+        }
+        if raw.hasPrefix("SOTA-") {
+            return "sota:\(raw.dropFirst(5))"
+        }
+        let prov = (provider ?? "sota").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let c = (code ?? raw).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return "\(prov.isEmpty ? "sota" : prov):\(c)"
+    }
+}
+
+enum ExitCapFilter: String, CaseIterable, Hashable, Identifiable {
+    case agy
+    case p2p
+    case yt
+    case ai
+
+    var id: String { rawValue }
+
+    var chipLabel: String {
+        switch self {
+        case .agy: return "AGY"
+        case .p2p: return "P2P"
+        case .yt:  return "YT"
+        case .ai:  return "AI"
+        }
+    }
+
+    var colLabel: String {
+        switch self {
+        case .agy: return "AG"
+        case .p2p: return "BT"
+        case .yt:  return "YT"
+        case .ai:  return "AI"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .agy: return "sparkles"
+        case .p2p: return "arrow.up.arrow.down"
+        case .yt:  return "play.fill"
+        case .ai:  return "waveform"
+        }
+    }
+
+    var helpText: String {
+        switch self {
+        case .agy: return "Antigravity + Gemini"
+        case .p2p: return "Торренты / Stremio (BitTorrent DPI)"
+        case .yt:  return "YouTube (не-RU геолокация)"
+        case .ai:  return "Groq (VoiceInk) / OpenAI"
+        }
+    }
+
+    func value(in cap: ExitCapability?) -> Bool? {
+        guard let cap else { return nil }
+        switch self {
+        case .agy: return cap.agy
+        case .p2p: return cap.p2p
+        case .yt:  return cap.yt
+        case .ai:  return cap.ai
+        }
+    }
+}
+
+private struct ExitCapFile: Codable {
+    let version: Int?
+    let updated_ts: Int?
+    let entries: [String: ExitCapability]?
+}
+
+enum ExitCapStore {
+    static var localPath: String {
+        (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/sota-heal/exit_caps.json")
+    }
+
+    static func merge(_ base: ExitCapability?, with incoming: ExitCapability) -> ExitCapability {
+        guard let base else { return incoming }
+        let newer = incoming.ts >= base.ts ? incoming : base
+        let older = incoming.ts >= base.ts ? base : incoming
+        return ExitCapability(
+            provider: newer.provider,
+            code: newer.code,
+            ts: newer.ts,
+            host: newer.host ?? older.host,
+            agy: newer.agy ?? older.agy,
+            agyMs: newer.agyMs ?? older.agyMs,
+            agyDetail: (newer.agyDetail?.isEmpty == false ? newer.agyDetail : older.agyDetail),
+            p2p: newer.p2p ?? older.p2p,
+            p2pMs: newer.p2pMs ?? older.p2pMs,
+            p2pDetail: (newer.p2pDetail?.isEmpty == false ? newer.p2pDetail : older.p2pDetail),
+            yt: newer.yt ?? older.yt,
+            ytGl: (newer.ytGl?.isEmpty == false ? newer.ytGl : older.ytGl),
+            ytDetail: (newer.ytDetail?.isEmpty == false ? newer.ytDetail : older.ytDetail),
+            ai: newer.ai ?? older.ai,
+            aiDetail: (newer.aiDetail?.isEmpty == false ? newer.aiDetail : older.aiDetail)
+        )
+    }
+
+    static func loadMerged() -> [String: ExitCapability] {
+        var result: [String: ExitCapability] = [:]
+
+        func absorb(_ map: [String: ExitCapability]?) {
+            guard let map else { return }
+            for (_, rec) in map {
+                let key = SotaCountryItem.normalizedCapKey(provider: rec.provider, tag: rec.code, code: rec.code)
+                result[key] = merge(result[key], with: rec)
+            }
+        }
+
+        if let snapCaps = SnapshotStore.load()?.sota?.exitCaps {
+            absorb(snapCaps)
+        }
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: localPath)),
+           let file = try? JSONDecoder().decode(ExitCapFile.self, from: data) {
+            absorb(file.entries)
+        }
+        return result
     }
 }
 
@@ -30,6 +170,9 @@ enum SotaClashClient {
     static var tunCliPath: String {
         (NSHomeDirectory() as NSString).appendingPathComponent(".agents/skills/network-setup/scripts/sota-mac-tun.py")
     }
+
+    private static let probeQueue = DispatchQueue(label: "ru.romanovgleb.llu.exitprobe", qos: .utility)
+    private static var probeRunning = false
 
     static func isManualOff() -> Bool {
         let fm = FileManager.default
@@ -62,6 +205,36 @@ enum SotaClashClient {
         let msg = (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let out = (String(data: outData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return (proc.terminationStatus == 0, msg.isEmpty ? out : msg)
+    }
+
+    /// Passive zero-Sota-API capability check on the already-active exit.
+    /// Safe to invoke detached after switch (survives panel dismissal).
+    static func probeActiveInBackground(
+        delay: TimeInterval = 0.0,
+        completion: (([String: ExitCapability]) -> Void)? = nil
+    ) {
+        probeQueue.asyncAfter(deadline: .now() + delay) {
+            if probeRunning {
+                let merged = ExitCapStore.loadMerged()
+                DispatchQueue.main.async { completion?(merged) }
+                return
+            }
+            probeRunning = true
+            defer { probeRunning = false }
+            _ = runTunCLI(["probe-active", "--json"], timeout: 18.0)
+            let merged = ExitCapStore.loadMerged()
+            DispatchQueue.main.async { completion?(merged) }
+        }
+    }
+
+    static func ensureSeedIfNeeded(completion: @escaping ([String: ExitCapability]) -> Void) {
+        probeQueue.async {
+            if !FileManager.default.fileExists(atPath: ExitCapStore.localPath) {
+                _ = runTunCLI(["probe-active", "--seed-only"], timeout: 6.0)
+            }
+            let merged = ExitCapStore.loadMerged()
+            DispatchQueue.main.async { completion(merged) }
+        }
     }
 
     struct ProxyState {
@@ -263,16 +436,19 @@ final class SotaPickerModel: ObservableObject {
     @Published var query: String = "" {
         didSet { selectedIndex = 0 }
     }
+    @Published var activeFilters: Set<ExitCapFilter> = [] {
+        didSet { selectedIndex = 0 }
+    }
     @Published var items: [SotaCountryItem] = []
     @Published var activeTag: String = ""
     @Published var resolvedTag: String = ""
-    @Published var pings: [String: Int] = [:]
-    @Published var agyCodes: Set<String> = []
+    @Published var exitCaps: [String: ExitCapability] = [:]
     @Published var selectedIndex: Int = 0
     @Published var statusMessage: String? = nil
     @Published var isOffline: Bool = false
     @Published var isManualOff: Bool = false
     @Published var isSwitching: Bool = false
+    @Published var isProbingActive: Bool = false
 
     var providerLabel: String {
         if let p = items.first(where: { $0.provider != nil && $0.tag != "direct" })?.provider?.uppercased() {
@@ -284,36 +460,160 @@ final class SotaPickerModel: ObservableObject {
     var onDismiss: (() -> Void)?
     var onCountryChanged: ((String?, String?) -> Void)?
 
+    var activeItem: SotaCountryItem? {
+        let target = resolvedTag.isEmpty ? activeTag : resolvedTag
+        guard !target.isEmpty, target != "direct" else { return nil }
+        return items.first(where: { $0.tag == target })
+    }
+
+    var activeCap: ExitCapability? {
+        if let item = activeItem {
+            return cap(for: item)
+        }
+        let target = resolvedTag.isEmpty ? activeTag : resolvedTag
+        guard !target.isEmpty, target != "direct" else { return nil }
+        let key = SotaCountryItem.normalizedCapKey(provider: providerLabel.lowercased(), tag: target)
+        return exitCaps[key]
+    }
+
+    var totalExitCount: Int {
+        items.filter { $0.tag != "direct" }.count
+    }
+
+    func cap(for item: SotaCountryItem) -> ExitCapability? {
+        guard item.tag != "direct" else { return nil }
+        return exitCaps[item.capKey]
+    }
+
+    func toggleFilter(_ filter: ExitCapFilter) {
+        if activeFilters.contains(filter) {
+            activeFilters.remove(filter)
+        } else {
+            activeFilters.insert(filter)
+        }
+    }
+
+    func clearFilters() {
+        activeFilters.removeAll()
+    }
+
+    private func capabilitySearchKeywords(for item: SotaCountryItem) -> String {
+        guard let c = cap(for: item) else { return "" }
+        var parts: [String] = []
+        if c.agy == true { parts.append("agy antigravity gemini") }
+        if c.p2p == true { parts.append("p2p bt torrent торрент торренты stremio") }
+        if c.yt == true  { parts.append("yt youtube ютуб") }
+        if c.ai == true  { parts.append("ai groq openai voiceink") }
+        return parts.joined(separator: " ")
+    }
+
     var filteredItems: [SotaCountryItem] {
+        var base = items
+        if !activeFilters.isEmpty {
+            base = base.filter { item in
+                guard item.tag != "direct" else { return false }
+                let c = cap(for: item)
+                return activeFilters.allSatisfy { $0.value(in: c) == true }
+            }
+        }
+
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return items }
-        let exact = items.filter {
+        if q.isEmpty { return base }
+
+        let tokens = q.split(separator: " ").map(String.init)
+        let exact = base.filter {
             $0.tag.lowercased() == q || $0.code.lowercased() == q || $0.displayCode.lowercased() == q
         }
-        let prefix = items.filter { item in
+        let prefix = base.filter { item in
             !exact.contains(item) && (
                 item.code.lowercased().hasPrefix(q)
+                || item.displayCode.lowercased().hasPrefix(q)
                 || item.name.lowercased().hasPrefix(q)
                 || item.en_name.lowercased().hasPrefix(q)
             )
         }
-        let contains = items.filter { item in
-            !exact.contains(item) && !prefix.contains(item) && (
-                item.name.lowercased().contains(q)
-                || item.en_name.lowercased().contains(q)
-                || item.tag.lowercased().contains(q)
-            )
+        let contains = base.filter { item in
+            guard !exact.contains(item) && !prefix.contains(item) else { return false }
+            let hay = [
+                item.tag,
+                item.code,
+                item.displayCode,
+                item.name,
+                item.en_name,
+                capabilitySearchKeywords(for: item),
+            ].joined(separator: " ").lowercased()
+            return tokens.allSatisfy { hay.contains($0) }
         }
         return exact + prefix + contains
+    }
+
+    var footerLeftText: String {
+        if isProbingActive {
+            return "Проверяю активный выход..."
+        }
+        if !activeFilters.isEmpty || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let shown = filteredItems.filter { $0.tag != "direct" }.count
+            return "\(shown) из \(totalExitCount) подходят под фильтр"
+        }
+        return "\(totalExitCount) стран · 0 сканов Sota API"
+    }
+
+    var footerRightText: String {
+        guard let c = activeCap else {
+            return isOffline || activeTag == "direct" ? "VPN выкл" : "кэш"
+        }
+        return "кэш · \(Self.formatAge(ts: c.ts, host: c.host))"
+    }
+
+    static func formatAge(ts: Int, host: String?) -> String {
+        guard ts > 0 else { return "-" }
+        let delta = max(0, Int(Date().timeIntervalSince1970) - ts)
+        if delta < 90 { return "сейчас" }
+        if delta < 3600 { return "\(delta / 60)м" }
+        if delta < 86400 { return "\(delta / 3600)ч" }
+        return "\(delta / 86400)д"
+    }
+
+    func tooltip(for item: SotaCountryItem) -> String {
+        if item.tag == "direct" {
+            return "Остановить демон com.gleb.sota-tun и снять utun98"
+        }
+        let prov = (item.provider ?? "sota").uppercased()
+        guard let c = cap(for: item) else {
+            return "\(item.flag) \(item.shortName) · \(prov)\nЕщё не проверялось - после переключения проверится автоматически"
+        }
+        let age = Self.formatAge(ts: c.ts, host: c.host)
+        let src = (c.host == "seed") ? "базовый тест · \(age)" : "проверено \(age) назад"
+        let agyTxt = Self.fmtLine(c.agy, detail: c.agyDetail)
+        let p2pTxt = Self.fmtLine(c.p2p, detail: c.p2pDetail)
+        let ytTxt  = Self.fmtLine(c.yt, detail: c.ytDetail)
+        let aiTxt  = Self.fmtLine(c.ai, detail: c.aiDetail)
+        return """
+        \(item.flag) \(item.shortName) · \(prov) (\(src))
+        AGY / Gemini: \(agyTxt)
+        Торренты: \(p2pTxt)
+        YouTube: \(ytTxt)
+        Groq / OpenAI: \(aiTxt)
+        """
+    }
+
+    private static func fmtLine(_ ok: Bool?, detail: String?) -> String {
+        let d = (detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !d.isEmpty { return d }
+        guard let ok else { return "не проверялось" }
+        return ok ? "OK" : "недоступно"
     }
 
     func reload() {
         query = ""
         selectedIndex = 0
         statusMessage = nil
+        exitCaps = ExitCapStore.loadMerged()
 
-        if let snap = SnapshotStore.load(), let sota = snap.sota {
-            agyCodes = Set(sota.agyNodes.map { $0.code.uppercased() })
+        if exitCaps.isEmpty {
+            SotaClashClient.ensureSeedIfNeeded { [weak self] merged in
+                self?.exitCaps = merged
+            }
         }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -328,9 +628,7 @@ final class SotaPickerModel: ObservableObject {
                     self.activeTag = state.active
                     self.resolvedTag = state.resolved
                     self.items = countries
-                    if self.providerLabel != "SOTA" {
-                        self.probeTopPings()
-                    }
+                    self.maybeAutoProbeActive()
                 } else {
                     self.isOffline = true
                     self.isManualOff = manualOff
@@ -343,14 +641,22 @@ final class SotaPickerModel: ObservableObject {
         }
     }
 
-    func probeTopPings() {
-        let topTags = items.map(\.tag).filter { $0 != "AUTO" && $0 != "direct" }.prefix(10)
-        for tag in topTags {
-            SotaClashClient.probeDelay(tag: tag) { [weak self] ms in
-                if let ms {
-                    self?.pings[tag] = ms
-                }
-            }
+    private func maybeAutoProbeActive() {
+        guard !isOffline, !isManualOff, activeTag != "direct", !activeTag.isEmpty else { return }
+        let now = Int(Date().timeIntervalSince1970)
+        if let c = activeCap, c.host != "seed", (now - c.ts) < 1800 {
+            return
+        }
+        probeActiveNow()
+    }
+
+    func probeActiveNow() {
+        guard !isProbingActive, !isOffline, !isManualOff, activeTag != "direct" else { return }
+        isProbingActive = true
+        SotaClashClient.probeActiveInBackground(delay: 0.0) { [weak self] merged in
+            guard let self else { return }
+            self.isProbingActive = false
+            self.exitCaps = merged
         }
     }
 
@@ -367,7 +673,6 @@ final class SotaPickerModel: ObservableObject {
             pick(list[idx])
             return
         }
-        // Allow direct typed code fallback (e.g. user typed "off" or an exact code)
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         let target = ["off", "выкл", "direct"].contains(q.lowercased()) ? "direct" : q.uppercased()
@@ -422,6 +727,7 @@ final class SotaPickerModel: ObservableObject {
                     self.activeTag = active ?? tag
                     self.resolvedTag = resolved ?? self.activeTag
                     self.onCountryChanged?(self.activeTag, self.resolvedTag)
+                    SotaClashClient.probeActiveInBackground(delay: 1.5)
                     self.onDismiss?()
                 } else {
                     self.statusMessage = err ?? "Ошибка запуска"
@@ -437,6 +743,7 @@ final class SotaPickerModel: ObservableObject {
                 self.activeTag = active ?? tag
                 self.resolvedTag = resolved ?? self.activeTag
                 self.onCountryChanged?(self.activeTag, self.resolvedTag)
+                SotaClashClient.probeActiveInBackground(delay: 1.5)
                 self.onDismiss?()
             } else {
                 self.statusMessage = err ?? "Ошибка переключения"
@@ -445,7 +752,40 @@ final class SotaPickerModel: ObservableObject {
     }
 }
 
-// MARK: - Monochrome SwiftUI Picker View
+// MARK: - Monochrome Capability Icon Slot
+
+private struct CapIconSlot: View {
+    let filter: ExitCapFilter
+    let value: Bool?
+    var compact: Bool = false
+
+    private var iconSize: CGFloat { compact ? 8.5 : 10.0 }
+    private var slotW: CGFloat { compact ? 13 : 20 }
+    private var slotH: CGFloat { compact ? 13 : 18 }
+
+    var body: some View {
+        ZStack {
+            if let ok = value {
+                Image(systemName: filter.symbol)
+                    .font(.system(size: iconSize, weight: .semibold))
+                    .foregroundColor(Color.primary.opacity(ok ? 0.88 : 0.16))
+                if !ok {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.32))
+                        .frame(width: compact ? 9 : 11, height: 1.1)
+                        .rotationEffect(.degrees(-42))
+                }
+            } else {
+                Text("·")
+                    .font(.system(size: compact ? 10 : 13, weight: .bold))
+                    .foregroundColor(Color.primary.opacity(0.36))
+            }
+        }
+        .frame(width: slotW, height: slotH)
+    }
+}
+
+// MARK: - Monochrome SwiftUI Picker View (Variant A)
 
 private struct SotaPickerView: View {
     @ObservedObject var model: SotaPickerModel
@@ -454,10 +794,11 @@ private struct SotaPickerView: View {
     private var activeBadgeText: String {
         if model.isManualOff || model.activeTag == "direct" { return "OFF" }
         if model.isOffline { return "DOWN" }
+        let display = model.activeItem?.displayCode ?? model.activeTag
         if model.activeTag == "AUTO" && !model.resolvedTag.isEmpty && model.resolvedTag != "AUTO" {
             return "AUTO -> \(model.resolvedTag)"
         }
-        return model.activeTag.isEmpty ? "..." : model.activeTag
+        return display.isEmpty ? "..." : display
     }
 
     var body: some View {
@@ -479,25 +820,63 @@ private struct SotaPickerView: View {
                             .fill(model.activeTag == "direct" || model.isOffline ? Color.primary.opacity(0.88) : Color.primary.opacity(0.10))
                     )
 
+                // Live status indicator for currently active exit
+                if !model.isOffline && !model.isManualOff && model.activeTag != "direct",
+                   let curCap = model.activeCap {
+                    if curCap.agy == false {
+                        Text("AGY!")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(Color(nsColor: .windowBackgroundColor))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(Color.primary.opacity(0.86))
+                            )
+                            .help("Текущий выход не пускает Antigravity: \(curCap.agyDetail ?? "403 geo-block")")
+                    } else {
+                        HStack(spacing: 1) {
+                            ForEach(ExitCapFilter.allCases) { f in
+                                CapIconSlot(filter: f, value: f.value(in: curCap), compact: true)
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color.primary.opacity(0.06))
+                        )
+                        .help(model.activeItem.map { model.tooltip(for: $0) } ?? "Статус текущего выхода")
+                    }
+                }
+
                 Spacer()
 
                 Button {
-                    model.probeTopPings()
+                    model.probeActiveNow()
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(Color.primary.opacity(0.55))
+                        .foregroundColor(Color.primary.opacity(model.isProbingActive ? 0.90 : 0.55))
+                        .rotationEffect(.degrees(model.isProbingActive ? 360 : 0))
+                        .animation(
+                            model.isProbingActive
+                                ? .linear(duration: 0.9).repeatForever(autoreverses: false)
+                                : .default,
+                            value: model.isProbingActive
+                        )
                         .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.plain)
-                .help("Обновить пинг")
+                .disabled(model.isProbingActive || model.isOffline || model.activeTag == "direct")
+                .help("Перепроверить текущий активный выход (0 запросов к Sota API)")
 
                 Button {
                     model.toggleOnOff()
                 } label: {
                     Text((model.isOffline || model.isManualOff || model.activeTag == "direct") ? "ON" : "OFF")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(Color.primary.opacity(0.75))
+                        .foregroundColor(Color.primary.opacity(0.78))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(
@@ -509,16 +888,16 @@ private struct SotaPickerView: View {
             }
             .padding(.horizontal, 12)
             .padding(.top, 10)
-            .padding(.bottom, 8)
+            .padding(.bottom, 7)
 
             // Search / input box
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11))
                     .foregroundColor(Color.primary.opacity(0.40))
-                TextField("Код или страна (FI, DE, NL...)", text: $model.query)
+                TextField("Код, страна или agy / p2p...", text: $model.query)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12))
+                    .font(.system(size: 11.5))
                     .focused($searchFocused)
                     .onSubmit {
                         model.pickSelected()
@@ -535,7 +914,7 @@ private struct SotaPickerView: View {
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.vertical, 5.5)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(Color.primary.opacity(0.07))
@@ -544,6 +923,53 @@ private struct SotaPickerView: View {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .stroke(Color.primary.opacity(0.14), lineWidth: 0.75)
             )
+            .padding(.horizontal, 10)
+            .padding(.bottom, 7)
+
+            // Filter chips bar
+            HStack(spacing: 5) {
+                ForEach(ExitCapFilter.allCases) { f in
+                    let isOn = model.activeFilters.contains(f)
+                    Button {
+                        model.toggleFilter(f)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: f.symbol)
+                                .font(.system(size: 8.5, weight: .semibold))
+                            Text(f.chipLabel)
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .foregroundColor(isOn ? Color(nsColor: .windowBackgroundColor) : Color.primary.opacity(0.62))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(isOn ? Color.primary.opacity(0.90) : Color.primary.opacity(0.05))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .stroke(Color.primary.opacity(isOn ? 0.92 : 0.14), lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Фильтр: \(f.helpText)")
+                }
+
+                Spacer(minLength: 0)
+
+                if !model.activeFilters.isEmpty {
+                    Button {
+                        model.clearFilters()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundColor(Color.primary.opacity(0.45))
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Сбросить фильтры")
+                }
+            }
             .padding(.horizontal, 10)
             .padding(.bottom, 8)
 
@@ -557,79 +983,101 @@ private struct SotaPickerView: View {
 
             Divider().opacity(0.35)
 
+            // Column mini-header aligned with the 4 capability columns
+            HStack(spacing: 0) {
+                Text("СТРАНА")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundColor(Color.primary.opacity(0.32))
+
+                Spacer()
+
+                HStack(spacing: 2) {
+                    ForEach(ExitCapFilter.allCases) { f in
+                        Text(f.colLabel)
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundColor(Color.primary.opacity(model.activeFilters.contains(f) ? 0.80 : 0.32))
+                            .frame(width: 20, alignment: .center)
+                            .help(f.helpText)
+                    }
+                }
+                .padding(.trailing, 18) // matches gap(6) + checkmark(12)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 4.5)
+            .padding(.bottom, 3.5)
+
+            Divider().opacity(0.16)
+
             // Country list
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(spacing: 2) {
-                        ForEach(Array(model.filteredItems.enumerated()), id: \.element.id) { idx, item in
-                            let isCur = (item.tag == model.activeTag)
-                            let isSel = (idx == model.selectedIndex)
-                            let isAgy = model.agyCodes.contains(item.code.uppercased())
-                            let ping = model.pings[item.tag]
+                        if model.filteredItems.isEmpty {
+                            Text("Нет стран под этот фильтр")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color.primary.opacity(0.45))
+                                .padding(.vertical, 24)
+                        } else {
+                            ForEach(Array(model.filteredItems.enumerated()), id: \.element.id) { idx, item in
+                                let isCur = (item.tag == model.activeTag)
+                                let isSel = (idx == model.selectedIndex)
+                                let itemCap = model.cap(for: item)
 
-                            Button {
-                                model.pick(item)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Text(item.flag.isEmpty ? "·" : item.flag)
-                                        .font(.system(size: 12))
-                                        .frame(width: 18, alignment: .center)
+                                Button {
+                                    model.pick(item)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text(item.flag.isEmpty ? "·" : item.flag)
+                                            .font(.system(size: 12.5))
+                                            .frame(width: 18, alignment: .center)
 
-                                    Text(item.displayCode)
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .monospacedDigit()
-                                        .foregroundColor(Color.primary.opacity(isCur ? 1.0 : 0.86))
-                                        .frame(width: 38, alignment: .leading)
-
-                                    Text(item.name)
-                                        .font(.system(size: 11, weight: isCur ? .semibold : .regular))
-                                        .foregroundColor(Color.primary.opacity(isCur ? 0.96 : 0.72))
-                                        .lineLimit(1)
-
-                                    Spacer(minLength: 4)
-
-                                    if isAgy {
-                                        Text("AGY")
-                                            .font(.system(size: 8, weight: .semibold))
-                                            .foregroundColor(Color.primary.opacity(0.55))
-                                            .padding(.horizontal, 3.5)
-                                            .padding(.vertical, 1)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                                    .fill(Color.primary.opacity(0.08))
-                                            )
-                                    }
-
-                                    if let ping {
-                                        Text("\(ping)ms")
-                                            .font(.system(size: 9.5))
+                                        Text(item.displayCode)
+                                            .font(.system(size: 11, weight: .semibold))
                                             .monospacedDigit()
-                                            .foregroundColor(Color.primary.opacity(0.42))
-                                            .frame(width: 34, alignment: .trailing)
-                                    }
+                                            .lineLimit(1)
+                                            .foregroundColor(Color.primary.opacity(isCur ? 1.0 : 0.86))
+                                            .frame(width: 36, alignment: .leading)
 
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 9.5, weight: .bold))
-                                        .foregroundColor(Color.primary.opacity(isCur ? 0.90 : 0.0))
-                                        .frame(width: 12)
+                                        Text(item.shortName)
+                                            .font(.system(size: 11, weight: isCur ? .semibold : .regular))
+                                            .foregroundColor(Color.primary.opacity(isCur ? 0.96 : 0.72))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+
+                                        Spacer(minLength: 4)
+
+                                        if item.tag != "direct" {
+                                            HStack(spacing: 2) {
+                                                ForEach(ExitCapFilter.allCases) { f in
+                                                    CapIconSlot(filter: f, value: f.value(in: itemCap))
+                                                }
+                                            }
+                                        }
+
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                            .foregroundColor(Color.primary.opacity(isCur ? 0.92 : 0.0))
+                                            .frame(width: 12)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .fill(
+                                                isSel ? Color.primary.opacity(0.14) :
+                                                (isCur ? Color.primary.opacity(0.06) : Color.clear)
+                                            )
+                                    )
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .fill(
-                                            isSel ? Color.primary.opacity(0.14) :
-                                            (isCur ? Color.primary.opacity(0.06) : Color.clear)
-                                        )
-                                )
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
+                                .help(model.tooltip(for: item))
+                                .id(item.id)
                             }
-                            .buttonStyle(.plain)
-                            .id(item.id)
                         }
                     }
                     .padding(.horizontal, 6)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 5)
                 }
                 .onChange(of: model.selectedIndex) { _, newIdx in
                     let list = model.filteredItems
@@ -638,8 +1086,26 @@ private struct SotaPickerView: View {
                     }
                 }
             }
+
+            Divider().opacity(0.25)
+
+            // Footer strip
+            HStack {
+                Text(model.footerLeftText)
+                    .font(.system(size: 9.5))
+                    .foregroundColor(Color.primary.opacity(0.42))
+                    .lineLimit(1)
+                Spacer()
+                Text(model.footerRightText)
+                    .font(.system(size: 9.5))
+                    .monospacedDigit()
+                    .foregroundColor(Color.primary.opacity(0.42))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.black.opacity(0.12))
         }
-        .frame(width: 268, height: 348)
+        .frame(width: 312, height: 434)
         .background(VisualEffectBackground())
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
@@ -722,8 +1188,10 @@ final class SotaPickerController: NSObject, NSWindowDelegate {
         m.reload()
         self.model = m
 
+        let w: CGFloat = 312
+        let h: CGFloat = 434
         let p = KeyablePanel(
-            contentRect: NSRect(x: 0, y: 0, width: 268, height: 348),
+            contentRect: NSRect(x: 0, y: 0, width: w, height: h),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -738,15 +1206,12 @@ final class SotaPickerController: NSObject, NSWindowDelegate {
         p.delegate = self
         p.contentViewController = NSHostingController(rootView: SotaPickerView(model: m))
 
-        let w: CGFloat = 268
-        let h: CGFloat = 348
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
         let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         var x: CGFloat
         var y: CGFloat
         if let anchor = anchorRect, anchor.width > 0 {
-            // Drop down neatly centered beneath the menu bar item
             x = anchor.midX - w / 2
             y = anchor.minY - h - 6
         } else {

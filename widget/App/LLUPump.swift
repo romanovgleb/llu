@@ -362,7 +362,13 @@ enum LLUPump {
                     }
                 }
             }
-            sota = SotaStatus(active: active, activeOk: activeOk, activeMs: activeMs, agyNodes: nodes, probedEpoch: probedEpoch)
+            var exitCaps: [String: ExitCapability]? = nil
+            if let capsObj = sobj["exit_caps"] as? [String: Any],
+               let capsData = try? JSONSerialization.data(withJSONObject: capsObj),
+               let decoded = try? JSONDecoder().decode([String: ExitCapability].self, from: capsData) {
+                exitCaps = decoded
+            }
+            sota = SotaStatus(active: active, activeOk: activeOk, activeMs: activeMs, agyNodes: nodes, probedEpoch: probedEpoch, exitCaps: exitCaps)
         }
 
         var fallback: [ProviderRow] = []

@@ -49,12 +49,42 @@ struct SotaNode: Codable, Identifiable {
     let ms: Int
 }
 
+struct ExitCapability: Codable, Equatable {
+    let provider: String
+    let code: String
+    let ts: Int
+    let host: String?
+    let agy: Bool?
+    let agyMs: Int?
+    let agyDetail: String?
+    let p2p: Bool?
+    let p2pMs: Int?
+    let p2pDetail: String?
+    let yt: Bool?
+    let ytGl: String?
+    let ytDetail: String?
+    let ai: Bool?
+    let aiDetail: String?
+
+    enum CodingKeys: String, CodingKey {
+        case provider, code, ts, host, agy, p2p, yt, ai
+        case agyMs = "agy_ms"
+        case agyDetail = "agy_detail"
+        case p2pMs = "p2p_ms"
+        case p2pDetail = "p2p_detail"
+        case ytGl = "yt_gl"
+        case ytDetail = "yt_detail"
+        case aiDetail = "ai_detail"
+    }
+}
+
 struct SotaStatus: Codable {
     let active: String
     let activeOk: Bool?
     let activeMs: Int?
     let agyNodes: [SotaNode]
     let probedEpoch: Int?
+    var exitCaps: [String: ExitCapability]? = nil
 }
 
 struct LLUSnapshot: Codable {

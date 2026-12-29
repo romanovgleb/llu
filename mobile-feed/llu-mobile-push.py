@@ -389,7 +389,7 @@ def _read_rog_clash_active() -> tuple[str, str, str]:
 
 
 def _read_sota_status(now: float) -> dict:
-    """Zero-cost read of ROG active VPN node + cached AGY-eligible nodes (when same provider)."""
+    """Zero-cost read of ROG active VPN node + passive exit_caps cache (0 Sota API calls)."""
     active_code, active_provider, active_server = _read_rog_clash_active()
 
     if not active_code and SOTA_CHOSEN_PATH.is_file():
@@ -406,6 +406,36 @@ def _read_sota_status(now: float) -> dict:
             active_server = node.split(":")[0] if node else ""
         except Exception:
             pass
+
+    exit_caps: dict[str, dict] = {}
+    try:
+        import sys as _sys
+
+        _net_scripts = str(Path.home() / ".agents" / "skills" / "network-setup" / "scripts")
+        if _net_scripts not in _sys.path:
+            _sys.path.insert(0, _net_scripts)
+        import vpn_exit_probe  # type: ignore
+
+        exit_caps = vpn_exit_probe.load_cache()
+        if active_provider in ("sota", "blanc") and active_code and active_code != "OFF":
+            _, _, active_key = vpn_exit_probe.normalize_exit_key(active_provider, active_code)
+            cur = exit_caps.get(active_key)
+            stale = (
+                not isinstance(cur, dict)
+                or cur.get("host") == "seed"
+                or (now - float(cur.get("ts") or 0)) >= 1800
+            )
+            if stale:
+                updated = vpn_exit_probe.probe_active_exit(
+                    provider=active_provider,
+                    code=active_code,
+                    http_proxy="http://127.0.0.1:12081",
+                    socks_proxy="socks5://127.0.0.1:12080",
+                )
+                if updated:
+                    exit_caps = vpn_exit_probe.load_cache()
+    except Exception:
+        exit_caps = {}
 
     cached: dict = {}
     if SOTA_AGY_CACHE_PATH.is_file():
@@ -424,13 +454,21 @@ def _read_sota_status(now: float) -> dict:
     active_ms = act_cached.get("ms")
     active_gl = act_cached.get("gl")
 
-    # Verify live active node (1 tiny cached check every 10m; avoids stale cache/lastgasp mismatch)
+    if active_provider in ("sota", "blanc") and active_code and active_code != "OFF":
+        cap_rec = exit_caps.get(f"{active_provider}:{active_code}")
+        if isinstance(cap_rec, dict) and cap_rec.get("agy") is not None:
+            active_ok = bool(cap_rec.get("agy"))
+            active_ms = cap_rec.get("agy_ms")
+            active_gl = cap_rec.get("yt_gl") or ("OK" if active_ok else "RU")
+            probed_epoch = max(probed_epoch, int(cap_rec.get("ts") or 0))
+
+    # Fallback live check if exit_caps didn't have AGY status for active node
     cached_srv = str(act_cached.get("server") or "")
     if active_code == "OFF":
         active_ok = False
         active_gl = "OFF"
         active_ms = None
-    elif active_server and (active_server != cached_srv or active_ok is None):
+    elif active_server and (active_ok is None or (not exit_caps and active_server != cached_srv)):
         q = _quick_live_sota_check(active_server, now)
         if q is not None:
             active_ok = q.get("ok")
@@ -442,11 +480,26 @@ def _read_sota_status(now: float) -> dict:
     if not active_code and act_cached.get("code"):
         active_code = str(act_cached["code"])
 
-    compact_nodes = [
-        {"code": str(n["code"]), "ms": int(n["ms"])}
-        for n in agy_nodes[:8]
-        if isinstance(n, dict) and n.get("code") and n.get("ms") is not None
+    # Prefer verified exit_caps for agy_nodes list (fixes empty pills when provider=sota)
+    target_prov = active_provider if active_provider in ("sota", "blanc") else "sota"
+    cap_agy = [
+        {"code": str(r["code"]), "ms": int(r.get("agy_ms") or 500), "ts": int(r.get("ts") or 0)}
+        for r in exit_caps.values()
+        if isinstance(r, dict)
+        and str(r.get("provider") or "").lower() == target_prov
+        and r.get("agy") is True
+        and r.get("code")
     ]
+    if cap_agy:
+        cap_agy.sort(key=lambda x: (x["ms"], x["code"]))
+        compact_nodes = [{"code": x["code"], "ms": x["ms"]} for x in cap_agy[:8]]
+        probed_epoch = max(probed_epoch, max((x["ts"] for x in cap_agy), default=0))
+    else:
+        compact_nodes = [
+            {"code": str(n["code"]), "ms": int(n["ms"])}
+            for n in agy_nodes[:8]
+            if isinstance(n, dict) and n.get("code") and n.get("ms") is not None
+        ]
 
     return {
         "active": active_code or "?",
@@ -456,6 +509,7 @@ def _read_sota_status(now: float) -> dict:
         "server": active_server,
         "agy_nodes": compact_nodes,
         "probed_epoch": probed_epoch,
+        "exit_caps": exit_caps,
     }
 
 
