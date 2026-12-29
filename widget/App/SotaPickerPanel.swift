@@ -14,6 +14,7 @@ struct SotaCountryItem: Identifiable, Codable, Equatable {
     let en_name: String
     let proto: String?
     let provider: String?
+    let bt_via: String?
 
     var displayCode: String {
         SotaCountryItem.shortDisplayCode(tag: tag, code: code)
@@ -92,7 +93,7 @@ enum ExitCapFilter: String, CaseIterable, Hashable, Identifiable {
         switch self {
         case .agy: return "Antigravity + Gemini"
         case .p2p: return "Торренты / Stremio (BitTorrent DPI)"
-        case .yt:  return "YouTube (не-RU геолокация)"
+        case .yt:  return "YouTube (воспроизведение видео, без bot-check)"
         case .ai:  return "Groq (VoiceInk) / OpenAI"
         }
     }
@@ -155,9 +156,23 @@ enum ExitCapStore {
     static func loadMerged() -> [String: ExitCapability] {
         var result: [String: ExitCapability] = [:]
 
+        func cleanLegacyYT(_ rec: ExitCapability) -> ExitCapability {
+            let det = rec.ytDetail ?? ""
+            let isLegacyGeo = det.contains("Google считает RU") || (det.hasPrefix("OK · GL=") && !det.contains("играет"))
+            guard isLegacyGeo else { return rec }
+            return ExitCapability(
+                provider: rec.provider, code: rec.code, ts: rec.ts, host: rec.host,
+                agy: rec.agy, agyMs: rec.agyMs, agyDetail: rec.agyDetail,
+                p2p: rec.p2p, p2pMs: rec.p2pMs, p2pDetail: rec.p2pDetail,
+                yt: nil, ytGl: rec.ytGl, ytDetail: nil,
+                ai: rec.ai, aiDetail: rec.aiDetail
+            )
+        }
+
         func absorb(_ map: [String: ExitCapability]?) {
             guard let map else { return }
-            for (_, rec) in map {
+            for (_, rawRec) in map {
+                let rec = cleanLegacyYT(rawRec)
                 let key = SotaCountryItem.normalizedCapKey(provider: rec.provider, tag: rec.code, code: rec.code)
                 result[key] = merge(result[key], with: rec)
             }
@@ -454,7 +469,8 @@ enum SotaClashClient {
                 name: tag == "direct" ? "Выкл (реальный OFF)" : tag,
                 en_name: tag,
                 proto: nil,
-                provider: nil
+                provider: nil,
+                bt_via: nil
             )
         }
     }
@@ -627,7 +643,32 @@ final class SotaPickerModel: ObservableObject {
 
     func cap(for item: SotaCountryItem) -> ExitCapability? {
         guard item.tag != "direct" else { return nil }
-        return session.exitCaps[item.capKey]
+        let raw = session.exitCaps[item.capKey]
+        // When Mac sing-box routes protocol:bittorrent -> BLANC-SK, any Sota country inherits working P2P
+        if let via = item.bt_via, !via.isEmpty {
+            let viaKey = SotaCountryItem.normalizedCapKey(provider: nil, tag: via)
+            if let viaCap = session.exitCaps[viaKey], viaCap.p2p == true, raw?.p2p != true {
+                let p2pDet = viaCap.p2pMs.map { "OK · авто-роут B-SK (\($0) ms)" } ?? "OK · авто-роут через B-SK"
+                if let r = raw {
+                    return ExitCapability(
+                        provider: r.provider, code: r.code, ts: r.ts, host: r.host,
+                        agy: r.agy, agyMs: r.agyMs, agyDetail: r.agyDetail,
+                        p2p: true, p2pMs: viaCap.p2pMs, p2pDetail: p2pDet,
+                        yt: r.yt, ytGl: r.ytGl, ytDetail: r.ytDetail,
+                        ai: r.ai, aiDetail: r.aiDetail
+                    )
+                }
+                return ExitCapability(
+                    provider: (item.provider ?? "sota").lowercased(), code: item.code.uppercased(),
+                    ts: viaCap.ts, host: "seed",
+                    agy: nil, agyMs: nil, agyDetail: nil,
+                    p2p: true, p2pMs: viaCap.p2pMs, p2pDetail: p2pDet,
+                    yt: nil, ytGl: nil, ytDetail: nil,
+                    ai: nil, aiDetail: nil
+                )
+            }
+        }
+        return raw
     }
 
     func toggleFilter(_ filter: ExitCapFilter) {
