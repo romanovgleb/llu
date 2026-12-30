@@ -399,8 +399,15 @@ enum SotaClashClient {
         }
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let msg = (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawErr = (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let out = (String(data: outData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let msg: String
+        if rawErr.contains("Traceback (") {
+            let lines = rawErr.split(whereSeparator: \.isNewline).map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            msg = lines.last ?? rawErr
+        } else {
+            msg = rawErr
+        }
         return (proc.terminationStatus == 0, msg.isEmpty ? out : msg)
     }
 
@@ -625,7 +632,10 @@ final class SotaPickerModel: ObservableObject {
     var onCountryChanged: ((String?, String?) -> Void)?
 
     var providerLabel: String {
-        if let p = items.first(where: { $0.provider != nil && $0.tag != "direct" })?.provider?.uppercased() {
+        if let p = activeItem?.provider?.uppercased(), !p.isEmpty {
+            return p
+        }
+        if let p = items.first(where: { $0.provider != nil && $0.tag != "direct" && $0.tag != "BLANC-SK" })?.provider?.uppercased() {
             return p
         }
         return session.providerName.uppercased()
@@ -850,7 +860,7 @@ final class SotaPickerModel: ObservableObject {
                 guard let self else { return }
                 self.items = countries
                 self.loadedTags = Set(state?.all ?? [])
-                if let p = countries.first(where: { $0.provider != nil && $0.tag != "direct" })?.provider {
+                if let p = countries.first(where: { $0.provider != nil && $0.tag != "direct" && $0.tag != "BLANC-SK" })?.provider {
                     self.session.providerName = p.lowercased()
                 }
                 guard !self.session.isTransitioning else { return }
